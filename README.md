@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🤖 CiaNet.ir
+# 🤖 selfbot-panel
 
 ### پنل مدیریت سلف‌بات تلگرام + سیستم SaaS کامل
 
@@ -120,7 +120,7 @@
 اسکریپتِ نصب را قبل از اجرای root مرور کنید (پیش‌فرضِ امن — نه pipe-to-bash لخت):
 
 ```bash
-curl -fsSL -o /tmp/cianet_quick_install.sh https://raw.githubusercontent.com/CiaNetIR/CiaNet.ir/main/quick_install.sh
+curl -fsSL -o /tmp/cianet_quick_install.sh https://raw.githubusercontent.com/CiaNetIR/selfbot-panel/main/quick_install.sh
 sha256sum /tmp/cianet_quick_install.sh   # برای ممیزی یادداشت کن
 less /tmp/cianet_quick_install.sh        # مرور کد
 sudo bash /tmp/cianet_quick_install.sh
@@ -141,7 +141,7 @@ sudo API_ID=YOUR_API_ID \
 نصب‌کنندهٔ سرویس (کاربر `cianet` + venv مطابق PEP 668 + یونیت systemd) را خودِ ریپو دارد:
 
 ```bash
-git clone https://github.com/CiaNetIR/CiaNet.ir.git /opt/cianet
+git clone https://github.com/CiaNetIR/selfbot-panel.git /opt/cianet
 cd /opt/cianet
 
 # ساخت env file — توجه: هش پسورد پنل باید bcrypt باشد؛
