@@ -7532,7 +7532,7 @@ WIZ_EDIT_NAME = "awaiting_new_name"
 
 RESERVED_TAGS = {"all", "new", "delete", ADMIN_BOT_SESSION_NAME}
 
-FONT_CHOICES = ["bold", "double", "sans", "sans_bold", "mono", "normal"]
+FONT_CHOICES = ["bold", "double", "sans", "sans_bold", "mono", "small", "tiny", "circle", "wide", "persian", "arabic", "normal"]
 
 # قابلیت‌های ساده‌ای که toggle‌شان فقط یک فلگ boolean را عوض می‌کند (بدون
 # نیاز به مدیریت تسک پس‌زمینه‌ی جداگانه)
@@ -10425,6 +10425,12 @@ _FONT_DIGITS: dict = {
     "sans": "𝟢𝟣𝟤𝟥𝟦𝟧𝟨𝟩𝟪𝟫",
     "sans_bold": "𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵",
     "mono": "𝟶𝟷𝟸𝟹𝟺𝟻𝟼𝟽𝟾𝟿",
+    "small": "⁰¹²³⁴⁵⁶⁷⁸⁹",
+    "tiny": "₀₁₂₃₄₅₆₇₈₉",
+    "circle": "⓪①②③④⑤⑥⑦⑧⑨",
+    "wide": "０１２３４５６７８９",
+    "persian": "۰۱۲۳۴۵۶۷۸۹",
+    "arabic": "٠١٢٣٤٥٦٧٨٩",
 }
 FONT_FA: dict = {
     "bold": "بولد",
@@ -10432,6 +10438,12 @@ FONT_FA: dict = {
     "sans": "سانس",
     "sans_bold": "سانس‌بولد",
     "mono": "مونو",
+    "small": "کوچیک",
+    "tiny": "خیلی‌کوچیک",
+    "circle": "دایره‌ای",
+    "wide": "پهن",
+    "persian": "فارسی",
+    "arabic": "عربی",
     "normal": "نرمال",
 }
 
