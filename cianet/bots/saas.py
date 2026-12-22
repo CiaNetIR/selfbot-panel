@@ -2791,6 +2791,38 @@ class SaaSBot:
             return [u for u in users if stats[u["user_id"]][0] == 0]
         return users
 
+    def _user_list_group(self, u: dict) -> tuple:
+        """گروه کاربر در فهرست کاربران: (شماره گروه، خط نمایشی).
+
+        ۰ 🟢 اشتراک فعال (غیرآزمایشی) و سلف لاگین‌شده
+        ۱ 🟣 اشتراک فعال (غیرآزمایشی) ولی سلف لاگین نشده
+        ۲ 🟡 آزمایشی
+        ۳ ⚪ بدون اشتراک (شامل منقضی)
+        """
+        uid = u["user_id"]
+        name = u.get("username") or f"کاربر …{str(uid)[-4:]}"
+        st = self._user_sub_status(uid)
+        total, active, stopped = self._user_selfbot_stats(uid)
+        if total == 0:
+            self_note = "بدون سلف"
+        elif active:
+            self_note = f"سلف فعال ({fa_digits(active)})"
+        else:
+            self_note = "سلف لاگین نشده"
+        days_note = ""
+        if st["active"]:
+            days_note = ("امروز آخرین روز" if st["days"] == 0
+                         else f"{fa_digits(st['days'])} روز مانده")
+        plan = str(st.get("plan") or "")
+        if st["active"] and plan.startswith("آزمایشی"):
+            return 2, f"• **{name}** — {plan} · {days_note} · {self_note}"
+        if st["active"]:
+            group = 0 if active else 1
+            return group, f"• **{name}** — {plan} · {days_note} · {self_note}"
+        if st["expired"]:
+            return 3, f"• **{name}** — اشتراک منقضی · {self_note}"
+        return 3, f"• **{name}** — بدون اشتراک · {self_note}"
+
     async def _owner_show_users(self, event, fkey: str = "all", page: int = 0):
         """لیست کاربران به‌صورت کارت (با فیلتر و صفحه‌بندی). هر کارت
         وضعیت اشتراک (روز باقی‌مانده) و آمار SelfBotهای همان کاربر را
@@ -2811,10 +2843,35 @@ class SaaSBot:
         fkey_label = {"all": "همه", "active": "فعال", "expired": "منقضی",
                       "nosub": "بدون اشتراک", "manual": "اضافه شده دستی",
                       "hasbot": "دارای SelfBot", "nobot": "بدون SelfBot"}.get(fkey, fkey)
-        body = []
-        for u in shown:
-            body.extend(self._user_card_lines(u))
-            body.append("")
+        # گروه‌بندی بر اساس اشتراک و لاگین سلف — ترتیب ثابت گروه‌ها:
+        # 🟢 فعال+لاگین، 🟣 فعال بدون لاگین سلف، 🟡 آزمایشی، ⚪ بدون اشتراک.
+        _group_titles = [
+            "🟢 **اشتراک فعال و سلف لاگین‌شده**",
+            "🟣 **اشتراک فعال ولی سلف لاگین نشده**",
+            "🟡 **آزمایشی**",
+            "⚪ **بدون اشتراک**",
+        ]
+        _all_groups = [self._user_list_group(u)[0] for u in users]
+        _counts = [_all_groups.count(i) for i in range(4)]
+        body = [
+            "🟢 فعال و لاگین: " + fa_digits(_counts[0])
+            + " · 🟣 فعال بدون لاگین سلف: " + fa_digits(_counts[1]),
+            "🟡 آزمایشی: " + fa_digits(_counts[2])
+            + " · ⚪ بدون اشتراک: " + fa_digits(_counts[3]),
+            "",
+        ]
+        _shown_grouped = sorted(
+            ((self._user_list_group(u), u) for u in shown),
+            key=lambda pair: pair[0][0],
+        )
+        _current_group = None
+        for (group, line), u in _shown_grouped:
+            if group != _current_group:
+                if _current_group is not None:
+                    body.append("")
+                body.append(_group_titles[group])
+                _current_group = group
+            body.append(line)
             # مسیر بازگشت دیگر در دکمه جاسازی نمی‌شود — پشته‌ی ناوبری
             # خودش می‌داند کاربر از کدام فیلتر/صفحه آمده است.
             buttons.append([UI.item(
@@ -5827,7 +5884,9 @@ class SaaSBot:
                     failed += 1
             except Exception:
                 failed += 1
-            await asyncio.sleep(0.05)
+            # تأخیر بین ارسال‌ها: ۰٫۷ ثانیه + jitter تا ۰٫۴ ثانیه
+            # (جلوگیری از FloodWait و الگوی اسپم یکنواخت).
+            await asyncio.sleep(0.7 + secrets.randbelow(400) / 1000)
         await event.edit(
             UI.screen(
                 "✅ ارسال همگانی انجام شد",

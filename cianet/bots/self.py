@@ -802,6 +802,7 @@ class SelfBot:
         است — کلاینت را به‌زور قطع می‌کنیم تا مسیر reconnect استاندارد فعال
         شود.
         """
+        _wd_failures = 0
         while True:
             try:
                 await asyncio.sleep(90)
@@ -811,23 +812,27 @@ class SelfBot:
                     await asyncio.wait_for(
                         self.client(GetStateRequest()), timeout=20
                     )
-                except asyncio.TimeoutError:
-                    print(f"🩺 [{self.tag}] Watchdog: کانکشن پاسخ نداد (تایم‌اوت) — قطع اجباری برای reconnect")
-                    try:
-                        await self.client.disconnect()
-                    except Exception:
-                        pass
+                    _wd_failures = 0
                 except errors.FloodWaitError as _fe:
                     # v2.9.1: ثبت flood_until برای coordination
                     import time as _t
                     self._flood_until = _t.time() + (_fe.seconds or 30) + FLOOD_RECOVER_GRACE
                     print(f"⏳ [{self.tag}] FloodWait {_fe.seconds}s در watchdog — flood_until ست شد")
+                except (asyncio.TimeoutError, ConnectionError, OSError) as e:
+                    # فقط timeout/خطای اتصال و فقط بعد از ۲ شکست پیاپی
+                    # disconnect می‌شود؛ یک blip گذرا نباید reconnect بسازد.
+                    _wd_failures += 1
+                    print(f"🩺 [{self.tag}] Watchdog: شکست اتصال {_wd_failures}/2 ({type(e).__name__})")
+                    if _wd_failures >= 2:
+                        _wd_failures = 0
+                        print(f"🩺 [{self.tag}] Watchdog: قطع اجباری برای reconnect")
+                        try:
+                            await self.client.disconnect()
+                        except Exception:
+                            pass
                 except Exception as e:
-                    print(f"🩺 [{self.tag}] Watchdog: خطا در چک سلامت کانکشن ({e}) — قطع اجباری برای reconnect")
-                    try:
-                        await self.client.disconnect()
-                    except Exception:
-                        pass
+                    # خطای غیراتصالی (RPC و...) دلیل disconnect نیست.
+                    print(f"🩺 [{self.tag}] Watchdog: خطای غیراتصالی در چک سلامت ({e}) — بدون قطع")
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -890,7 +895,11 @@ class SelfBot:
         self.tabchi_chat = state.get("tabchi_chat", self.tabchi_chat)
         self.tabchi_text = state.get("tabchi_text", self.tabchi_text)
         self.tabchi_media = state.get("tabchi_media", self.tabchi_media)
-        self.tabchi_interval = state.get("tabchi_interval", self.tabchi_interval)
+        try:
+            self.tabchi_interval = max(5, min(1440, int(
+                state.get("tabchi_interval", self.tabchi_interval))))
+        except (TypeError, ValueError):
+            self.tabchi_interval = 5
         tabchi_running = state.get("tabchi_running", False)
         raw_next_run = state.get("tabchi_next_run_at")
         try:
@@ -2479,11 +2488,28 @@ class SelfBot:
                     _ar_reply = find_auto_reply(self.tag, event.raw_text or "", _ar_uid)
                     if _ar_reply:
                         break
-                if _ar_reply:
-                    # مسیر امنِ ارسالِ این کلاس: client.send_message که با
-                    # _install_offline_preserving_sends گیت می‌شود
-                    # (flood/daily-cap/cooldown) — مثل ردیاب و تبچی.
-                    await self.client.send_message(event.chat_id, _ar_reply)
+                if _ar_reply and not await self._is_bot_chat(event.chat_id, event):
+                    # ضدلوپ: cooldown حداقل ۴۵ ثانیه به‌ازای هر چت و سقف
+                    # ۳۰ پاسخ در ساعت به‌ازای هر چت؛ فرستنده‌ی بات بالاتر
+                    # رد شد تا دو سلف/بات همدیگر را trigger نکنند.
+                    _ar_now = time.time()
+                    _ar_last = getattr(self, "_ar_last_by_chat", None)
+                    if _ar_last is None:
+                        _ar_last = self._ar_last_by_chat = {}
+                    _ar_hist = getattr(self, "_ar_hourly_by_chat", None)
+                    if _ar_hist is None:
+                        _ar_hist = self._ar_hourly_by_chat = {}
+                    _ar_times = [t for t in _ar_hist.get(event.chat_id, [])
+                                 if _ar_now - t < 3600]
+                    _ar_hist[event.chat_id] = _ar_times
+                    if (_ar_now - _ar_last.get(event.chat_id, 0) >= 45
+                            and len(_ar_times) < 30):
+                        # مسیر امنِ ارسالِ این کلاس: client.send_message که با
+                        # _install_offline_preserving_sends گیت می‌شود
+                        # (flood/daily-cap/cooldown) — مثل ردیاب و تبچی.
+                        await self.client.send_message(event.chat_id, _ar_reply)
+                        _ar_last[event.chat_id] = _ar_now
+                        _ar_times.append(_ar_now)
             except errors.FloodWaitError as _fwe:
                 _wait = (_fwe.seconds or 30) + 2
                 self._flood_until = time.time() + _wait
@@ -3061,6 +3087,7 @@ class SelfBot:
         مدیریت می‌کند — دیگر نیازی به چک is_connected() یا فیلتر پیام خطا
         در این تابع نیست.
         """
+        _presence_backoff = 5
         while True:
             try:
                 if self.online_enabled:
@@ -3079,10 +3106,14 @@ class SelfBot:
                 # ثابت بود — همه‌ی اکانت‌ها در ثانیه‌ی ۵۰ هم‌زمان presence
                 # update می‌زدن. حالا jitter اضافه کردیم.
                 if result is None and (not self.client or not self.client.is_connected()):
-                    await asyncio.sleep(5)
+                    # در قطعی backoff نمایی تا ۶۰ ثانیه، نه تلاش هر ۵ ثانیه.
+                    await asyncio.sleep(_presence_backoff)
+                    _presence_backoff = min(_presence_backoff * 2, 60)
                 elif self.online_enabled:
+                    _presence_backoff = 5
                     await asyncio.sleep(50 + random.uniform(-10, 10))
                 else:
+                    _presence_backoff = 5
                     await asyncio.sleep(180 + random.uniform(-20, 20))
             except (errors.AuthKeyError, errors.AuthKeyDuplicatedError):
                 return
@@ -3090,7 +3121,8 @@ class SelfBot:
                 raise
             except Exception as e:
                 print(f"⚠️ [{self.tag}] خطا در presence_loop (ادامه می‌دهد): {e}")
-                await asyncio.sleep(10)
+                await asyncio.sleep(_presence_backoff)
+                _presence_backoff = min(_presence_backoff * 2, 60)
 
     async def _preserve_offline(self) -> None:
         """
@@ -4656,6 +4688,7 @@ class SelfBot:
             try:
                 if self.client is None:
                     raise ConnectionError("client is None قبل از run_until_disconnected")
+                _loop_started = time.monotonic()
                 await self.client.run_until_disconnected()
             except asyncio.CancelledError:
                 raise
@@ -4705,7 +4738,11 @@ class SelfBot:
 
             try:
                 await self.reconnect()
-                consecutive_failures = 0
+                if time.monotonic() - _loop_started >= 300:
+                    consecutive_failures = 0
+                else:
+                    consecutive_failures += 1
+                    await asyncio.sleep(min(10 * (2 ** min(consecutive_failures, 5)), MAX_BACKOFF))
             except asyncio.CancelledError:
                 raise
             except Exception as e:

@@ -4,16 +4,17 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>هش و api_id — CiaNet Panel</title>
-  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="/app/styles.css">
+  <link rel="stylesheet" href="/app/theme.css">
 </head>
 <body>
   <div id="app"><div class="loading">در حال بارگذاری…</div></div>
   <div class="toast" id="toast"></div>
-  <script src="app.js"></script>
+  <script src="/app/app.js"></script>
   <script>
     (async () => {
       const user = await checkAuth();
-      if (!user) { location.href = "login.html"; return; }
+      if (!user) { location.href = "/app/login.html"; return; }
 
       let r;
       try {

@@ -59,6 +59,19 @@ Run:
   uvicorn web_panel:app --host 127.0.0.1 --port 8000
 """
 
+import os as _os
+def _load_env_files():
+    for _p in ("/etc/selfbot.env", _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".env")):
+        try:
+            with open(_p, encoding="utf-8") as _f:
+                for _line in _f:
+                    _line=_line.strip()
+                    if not _line or _line.startswith("#") or "=" not in _line: continue
+                    _k,_v=_line.split("=",1); _k=_k.strip(); _v=_v.strip().strip("'").strip('"')
+                    if _k: _os.environ.setdefault(_k,_v)
+        except OSError:
+            pass
+_load_env_files()
 import asyncio
 import hashlib
 import hmac
@@ -146,6 +159,17 @@ SESSION_TTL_SEC = 8 * 3600  # 8 hours
 # HTTP-only بدونِ TLS-terminator اصلاً نمی‌توانست لاگین کند (مرورگر
 # کوکیِ Secure را روی http خاموش می‌اندازد).
 _COOKIE_SECURE = os.environ.get("PANEL_COOKIE_SECURE", "1").strip() != "0"
+
+
+def _cookie_secure(request) -> bool:
+    # Secure خودکار: پشت تونل HTTPS درخواست به‌صورت http به uvicorn می‌رسد
+    # ولی X-Forwarded-Proto=https است؛ کوکی Secure روی http خاموش توسط
+    # مرورگر دور انداخته می‌شود و لاگین «Load failed» می‌دهد.
+    env = os.environ.get("PANEL_COOKIE_SECURE")
+    if env is not None and env.strip() != "":
+        return env.strip() != "0"
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return proto == "https" or request.url.scheme == "https"
 
 # CORS: dev + production
 ALLOWED_ORIGINS = os.environ.get("PANEL_CORS_ORIGINS", "http://localhost:3000").split(",")
@@ -496,6 +520,10 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in ALLOWED_ORIGINS],
+    # Tunnel public origins (localhost.run / Cloudflare quick tunnel).
+    # Same-origin requests need no CORS; this only covers cross-origin
+    # calls from the tunnel hostname itself. Never "*" with credentials.
+    allow_origin_regex=r"https://[a-z0-9-]+\.(app\.lhr\.life|trycloudflare\.com)",
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
@@ -706,16 +734,18 @@ async def auth_login(req: LoginRequest, request: Request, response: Response):
         value=token,
         httponly=True,
         samesite="lax",
+        path="/",
         max_age=SESSION_TTL_SEC,
-        secure=_COOKIE_SECURE,  # v2.23.6: PANEL_COOKIE_SECURE (پیش‌فرض روشن)
+        secure=_cookie_secure(request),  # v2.23.6: PANEL_COOKIE_SECURE (پیش‌فرض روشن)
     )
     response.set_cookie(
         key="cianet_csrf_token",
         value=csrf_token,
         httponly=False,  # JS must read this to include in X-CSRF-Token header
         samesite="lax",
+        path="/",
         max_age=SESSION_TTL_SEC,
-        secure=_COOKIE_SECURE,
+        secure=_cookie_secure(request),
     )
     return {"ok": True, "user": {"username": req.username, "role": "OWNER"}}
 
@@ -1991,16 +2021,18 @@ async def user_license_login(req: LicenseLoginRequest, request: Request, respons
         value=token,
         httponly=True,
         samesite="lax",
+        path="/",
         max_age=USER_SESSION_TTL_SEC,
-        secure=_COOKIE_SECURE,  # v2.23.6: PANEL_COOKIE_SECURE (پیش‌فرض روشن)
+        secure=_cookie_secure(request),  # v2.23.6: PANEL_COOKIE_SECURE (پیش‌فرض روشن)
     )
     response.set_cookie(
         key="cianet_user_csrf_token",
         value=user_csrf_token,
         httponly=False,  # JS باید بخواندش تا در X-CSRF-Token بفرستد
         samesite="lax",
+        path="/",
         max_age=USER_SESSION_TTL_SEC,
-        secure=_COOKIE_SECURE,
+        secure=_cookie_secure(request),
     )
     return {"ok": True, "user_id": user_id}
 
@@ -3428,6 +3460,20 @@ async def user_stop_live_session(request: Request, _: None = Depends(require_use
 # قابل دسترسی هستن. به‌علاوه یه alias کوتاه‌تر /u/ هم اضافه شد.
 _WEB_STATIC_DIR = _PROJECT_DIR / "web_static"
 if _WEB_STATIC_DIR.exists() and _WEB_STATIC_DIR.is_dir():
+    # /app, /app/ and /app/index.html have no index file in web_static,
+    # so the static mount 404s them. Redirect by session instead.
+    # Defined before the mount so these routes match first.
+    @app.get("/app")
+    @app.get("/app/")
+    @app.get("/app/index.html")
+    async def app_index_redirect(request: Request):
+        target = "/app/dashboard.html" if _valid_session(request) else "/app/login.html"
+        return JSONResponse(
+            status_code=307,
+            headers={"Location": target},
+            content={"redirect": target},
+        )
+
     # mount روی /app/* — صفحات HTML در web_static/ (ادمین + کاربر)
     app.mount("/app", StaticFiles(directory=str(_WEB_STATIC_DIR), html=True), name="web_static")
     # alias کوتاه‌تر برای پنل کاربر: /u/login.html و غیره

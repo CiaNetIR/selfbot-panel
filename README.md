@@ -539,3 +539,19 @@ MIT License — استفاده آزاد
 
 ## متغیر محیطی الزامی بکاپ
 - `CIANET_BACKUP_PASS`: رمز عبور الزامی برای رمزنگاری PBKDF2+Fernet بکاپ‌های روزانه و دستی (در صورت عدم تنظیم، ارسال بکاپ به‌صورت fail-closed متوقف می‌شود). برای رمزگشایی از `python3 tools/decrypt_backup.py <backup.zip>` استفاده کنید.
+
+
+## اجرای تازه روی سرور
+
+نصب با `quick_install.sh` پنل داخلی را خاموش می‌کند تا با پنل مستقل روی پورت ۸۰۰۰ تداخل نداشته باشد، رمز بکاپ خودکار را می‌سازد و حلقه بکاپ مستقل هنگام شروع و ساعت‌های ۰۰، ۰۶، ۱۲ و ۱۸ به وقت ایران بکاپ می‌گیرد و اعتبارسنجی می‌کند.
+
+روی سرور بدون systemd، بعد از ساخت `.env` با مقادیر لازم:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+tmux new-session -d -s cianet-main '.venv/bin/python main.py all'
+tmux new-session -d -s cianet-panel '.venv/bin/python web_panel.py'
+```
+
+فایل `.env` از `/etc/selfbot.env` و `.env` کنار پروژه خوانده می‌شود و مقادیر واقعی محیط بر آن اولویت دارند.

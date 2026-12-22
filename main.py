@@ -16,6 +16,19 @@
 چیدمان داده‌ها تغییری نکرده: config.json / sessions/ / downloads/ /
 tracker_media/ / dedicated_bots/ همان DATA_DIR قبلی (کنارِ ریشه) هستند.
 """
+import os as _os
+def _load_env_files():
+    for _p in ("/etc/selfbot.env", _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".env")):
+        try:
+            with open(_p, encoding="utf-8") as _f:
+                for _line in _f:
+                    _line=_line.strip()
+                    if not _line or _line.startswith("#") or "=" not in _line: continue
+                    _k,_v=_line.split("=",1); _k=_k.strip(); _v=_v.strip().strip("'").strip('"')
+                    if _k: _os.environ.setdefault(_k,_v)
+        except OSError:
+            pass
+_load_env_files()
 import cianet.core as _core
 from cianet.bots.ui import UI, NavStack
 from cianet.bots.admin import AdminBot
@@ -38,6 +51,13 @@ globals().update(
 # اتصال صریح برای خوانایی و linter — globals().update هم همین نام را
 # می‌آورد، ولی اینجا مستقیم روشنش می‌کنیم.
 _run_forever = _core._run_forever
+
+
+try:
+    from auto_backup_loop import start_auto_backup_loop as _start_auto_backup_loop
+    _start_auto_backup_loop()
+except Exception as _e:
+    print(f"auto backup loop not started: {_e}")
 
 if __name__ == "__main__":
     _run_forever()

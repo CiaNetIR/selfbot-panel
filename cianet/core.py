@@ -314,7 +314,10 @@ def db_init_db():
         c.execute('CREATE INDEX IF NOT EXISTS idx_sales_users_expiry ON sales_users(plan_expiry)')
         c.execute('CREATE INDEX IF NOT EXISTS idx_purchases_user ON purchases(user_id)')
         c.execute('CREATE INDEX IF NOT EXISTS idx_self_accounts_user ON self_accounts(user_id)')
-        c.execute("UPDATE self_accounts SET api_hash = '[REDACTED]', bot_token = '[REDACTED]' WHERE api_hash IS NOT NULL OR bot_token IS NOT NULL")
+        c.execute("CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMP)")
+        if not c.execute("SELECT 1 FROM schema_migrations WHERE name = 'redact_self_account_credentials_v1'").fetchone():
+            c.execute("UPDATE self_accounts SET api_hash = '[REDACTED]', bot_token = '[REDACTED]' WHERE api_hash IS NOT NULL OR bot_token IS NOT NULL")
+            c.execute("INSERT INTO schema_migrations (name, applied_at) VALUES ('redact_self_account_credentials_v1', CURRENT_TIMESTAMP)")
 
 # ========== توابع عمومی کاربران (از helper.py) ==========
 
@@ -5492,6 +5495,18 @@ def _collect_backup_files() -> dict:
                 files[os.path.join("sessions", fname)] = full
     if os.path.exists(ADMIN_LIST_FILE):
         files["admin_bot_admins.json"] = ADMIN_LIST_FILE
+    # بکاپ کامل: داده‌ی ربات‌های اختصاصی (دیتابیس/کانفیگ/سشن هر ربات)
+    _dedicated = os.path.join(_project_dir(), "dedicated_bots")
+    if os.path.isdir(_dedicated):
+        for _root, _dirs, _names in os.walk(_dedicated):
+            _dirs.sort()
+            for _fname in sorted(_names):
+                if _fname.endswith(("-wal", "-shm", "-journal")):
+                    continue
+                _full = os.path.join(_root, _fname)
+                if os.path.isfile(_full) and not os.path.islink(_full):
+                    _rel = os.path.relpath(_full, _project_dir()).replace(os.sep, "/")
+                    files[_rel] = _full
     return files
 
 
@@ -6088,6 +6103,19 @@ def validate_backup_zip(zip_path: str) -> tuple:
     """
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
+            _infos = zf.infolist()
+            if len(_infos) > 5000:
+                return False, "تعداد فایل‌های بکاپ بیش از حد مجاز است."
+            _total = 0
+            for _info in _infos:
+                if _info.file_size > 512 * 1024 * 1024:
+                    return False, f"فایل بکاپ بیش از حد بزرگ است: {_info.filename}"
+                _total += _info.file_size
+                if _total > 2 * 1024 * 1024 * 1024:
+                    return False, "حجم بازشده‌ی بکاپ بیش از حد مجاز است."
+                if (_info.file_size > 10 * 1024 * 1024 and _info.compress_size > 0
+                        and _info.file_size / _info.compress_size > 100):
+                    return False, f"نسبت فشرده‌سازی مشکوک در بکاپ: {_info.filename}"
             names = set(zf.namelist())
             if BACKUP_MANIFEST not in names:
                 return False, (
@@ -6131,12 +6159,16 @@ def validate_backup_zip(zip_path: str) -> tuple:
                 if not _zip_member_is_safe(name):
                     return False, f"نام فایل خطرناک در بکاپ: {name}"
                 if name not in allowed_roots:
-                    sub = name[len("sessions/"):] if name.startswith("sessions/") else None
-                    if sub is None or not sub or "/" in sub or "\\" in sub:
-                        return False, (
-                            f"فایل خارج از قالب پشتیبانی‌شده‌ی بکاپ در manifest: "
-                            f"{name}"
-                        )
+                    _ded = name[len("dedicated_bots/"):] if name.startswith("dedicated_bots/") else None
+                    if _ded is not None and "/" in _ded and "\\" not in _ded:
+                        pass  # dedicated_bots/<id>/<file...> مجاز است
+                    else:
+                        sub = name[len("sessions/"):] if name.startswith("sessions/") else None
+                        if sub is None or not sub or "/" in sub or "\\" in sub:
+                            return False, (
+                                f"فایل خارج از قالب پشتیبانی‌شده‌ی بکاپ در manifest: "
+                                f"{name}"
+                            )
                 data = zf.read(name)
                 if len(data) != int(entry.get("size", -1)):
                     return False, f"اندازه‌ی فایل با manifest هماهنگ نیست: {name}"
@@ -6204,7 +6236,28 @@ def _rollback_from_emergency(emergency_zip: str, restored: list,
     شود.
     """
     restored_dbs = []
-    with zipfile.ZipFile(emergency_zip, "r") as zf:
+    # بکاپ اضطراری با build_backup_zip ساخته می‌شود و CNB1 رمزگذاری‌شده
+    # است؛ قبل از بازکردن zip باید رمزگشایی شود وگرنه rollback همیشه
+    # با BadZipFile می‌میرد. فایل موقتِ رمزگشایی‌شده خصوصی (0600) است.
+    _emg_path = emergency_zip
+    try:
+        with open(emergency_zip, "rb") as _emg_f:
+            _emg_magic = _emg_f.read(4)
+    except OSError:
+        _emg_magic = b""
+    if _emg_magic == b"CNB1":
+        _emg_plain = _decrypt_cnb1_to_temp(
+            emergency_zip,
+            os.environ.get("CIANET_BACKUP_PASS", "").strip(),
+        )
+        if not _emg_plain:
+            raise RuntimeError(
+                "Rollback: رمزگشایی بکاپ اضطراری CNB1 ناموفق بود "
+                "(CIANET_BACKUP_PASS تنظیم نیست یا غلط است) — "
+                "rollback ناقص است."
+            )
+        _emg_path = _emg_plain
+    with zipfile.ZipFile(_emg_path, "r") as zf:
         for name, dest, existed in restored:
             if not existed:
                 # BUG #1: مقصدِ این entry قبل از Restore وجود نداشت — فایلِ
@@ -6642,15 +6695,8 @@ def _do_restore_locked(zip_path: str, workdir: str, emergency_zip: str,
         if not build_backup_zip(emergency_zip):
             shutil.rmtree(workdir, ignore_errors=True)
             return False, "ساخت بکاپ اضطراری از وضعیت فعلی ناموفق بود — Restore لغو شد."
-        # فقط آخرین بکاپ اضطراری نگه داشته می‌شود (نقطه‌ی برگشتِ دستی) —
-        # مقایسه با basename تا emergency_zipِ همین Restore هرگز حذف نشود.
-        _my_emg = os.path.basename(emergency_zip)
-        for old in os.listdir(DATA_DIR):
-            if old.startswith("pre_restore_backup_") and old != _my_emg:
-                try:
-                    os.remove(os.path.join(DATA_DIR, old))
-                except Exception:
-                    pass
+        # بکاپ‌های اضطراری قدیمی اینجا حذف نمی‌شوند؛ فقط بعد از موفقیت
+        # کامل Restore و با نگه‌داشتن دست‌کم دو نسخه پاک‌سازی می‌شوند.
 
         # WAL دیتابیس‌های در حال استفاده را قبل از replace جمع کن — نتیجه باید
         # موفق باشد (busy==0): اگر checkpoint ناقص/ناموفق باشد، Restore ادامه
@@ -6778,6 +6824,18 @@ def _do_restore_locked(zip_path: str, workdir: str, emergency_zip: str,
         if not ok_final:
             raise RuntimeError(msg_final)
 
+        # موفقیت کامل: حالا بکاپ‌های اضطراری قدیمی پاک شوند، دست‌کم دو نسخه بماند
+        try:
+            _emgs = [os.path.join(DATA_DIR, f) for f in os.listdir(DATA_DIR)
+                     if f.startswith("pre_restore_backup_")]
+            _emgs.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+            for _old in _emgs[2:]:
+                try:
+                    os.remove(_old)
+                except Exception:
+                    pass
+        except Exception:
+            pass
         shutil.rmtree(workdir, ignore_errors=True)
         return True, "بازیابی کامل با موفقیت انجام شد (Snapshot کامل + پاک‌سازی فایل‌های اضافی)"
     except Exception as e:
@@ -8195,10 +8253,19 @@ async def run_helper_bot_forever():
     backoff = 10
     while not SHUTTING_DOWN:
         bot = HelperBot()
+        _started_at = time.monotonic()
         try:
             await bot.start()
             await bot.client.run_until_disconnected()
-            backoff = 10
+            # ریست backoff فقط بعد از uptime پایدار؛ قطعِ تمیزِ زودهنگام
+            # هم backoff می‌گیرد تا حلقه‌ی ری‌استارت تایت نشود.
+            if time.monotonic() - _started_at >= 300:
+                backoff = 10
+            else:
+                print(f"⚠️ [helper] قطعِ زودهنگام (uptime < 300s) — "
+                      f"تلاش مجدد در {backoff} ثانیه")
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 300)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -11753,7 +11820,7 @@ async def main():
     # می‌خورد → uvicorn داخل تسک sys.exit(1) می‌زند → SystemExit کلِ
     # پروسه‌ی ربات اختصاصی را ~۳ ثانیه بعد از spawn می‌کشت (ربات «اصلاً
     # روشن نمی‌شد»). همان الگوی گاردِ حلقه‌ی scheduled_messages پایین‌تر.
-    embed_panel_env = os.environ.get("CIANET_EMBED_PANEL", "1").strip().lower()
+    embed_panel_env = os.environ.get("CIANET_EMBED_PANEL", "0").strip().lower()
     if IS_DEDICATED_BOT:
         print("ℹ️ [embed_panel] نمونه‌ی ربات اختصاصی است — پنل وب فقط در "
               "نمونه‌ی اصلی اجرا می‌شود (تداخل پورت با سرور اصلی).")
@@ -11837,15 +11904,26 @@ def _run_forever():
     consecutive_crashes = 0
     MAX_BACKOFF = 300
     while True:
+        _started = time.monotonic()
         try:
             asyncio.run(main())
-            break
+            if _shutdown_event is not None and _shutdown_event.is_set():
+                break
+            # برگشت عادی بدون shutdown = کرش خاموش؛ با backoff دوباره اجرا شود
+            if time.monotonic() - _started >= 300:
+                consecutive_crashes = 0
+            consecutive_crashes += 1
+            wait_time = min(10 * (2 ** min(consecutive_crashes, 5)), MAX_BACKOFF)
+            print(f"⚠️ main() بدون shutdown برگشت؛ تلاش مجدد در {wait_time} ثانیه...")
+            time.sleep(wait_time)
         except KeyboardInterrupt:
             print("\n🚪 exit code ")
             break
         except SystemExit:
             raise
         except Exception as e:
+            if time.monotonic() - _started >= 300:
+                consecutive_crashes = 0
             consecutive_crashes += 1
             wait_time = min(10 * (2 ** min(consecutive_crashes, 5)), MAX_BACKOFF)
             print(

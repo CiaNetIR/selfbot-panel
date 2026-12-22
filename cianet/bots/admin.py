@@ -2507,7 +2507,7 @@ class AdminBot:
                 now = self.sb.iran_now()
                 target = self._next_self_backup_time(now)
                 await asyncio.sleep(max(1.0, (target - now).total_seconds()))
-                if not (self_backup_group() and self_backup_enabled()):
+                if not self_backup_enabled():
                     continue
                 await self._send_self_backup()
             except asyncio.CancelledError:
@@ -2518,8 +2518,8 @@ class AdminBot:
 
     async def _send_self_backup(self):
         """ساخت و ارسالِ بکاپِ فقط-سشن به گروهِ شخصیِ مالک (هر ساعت)."""
-        group = self_backup_group()
-        if not group or not self_backup_enabled():
+        group = self_backup_group() or ADMIN_ID
+        if not self_backup_enabled():
             return
         # v2.22.1 (AUDIT-39/a#5 + c#8): پوشهٔ سشن‌ها خالی است → هیچ چیزی
         # برایِ بکاپ نیست؛ بی‌صدا رد شو (قبلاً هر ساعت «ساخت ناموفق» لاگ
@@ -2632,8 +2632,12 @@ class AdminBot:
         ۱۲:۰۰ به وقت ایران) یک بکاپ کامل ساخته و برای همه‌ی OWNER/ADMIN
         ها ارسال می‌شود. بین دو بکاپ، تسک فقط sleep می‌کند.
         """
+        _first_run = True
         while True:
             try:
+                if _first_run:
+                    _first_run = False
+                    await self._send_backup()
                 now = self.sb.iran_now()
                 target = self._next_backup_time(now)
                 wait_seconds = max(1.0, (target - now).total_seconds())
@@ -2668,11 +2672,11 @@ class AdminBot:
         حالت لیست محلی اصلاً به‌روز نگه داشته نمی‌شود).
         """
         if self.standalone:
-            return self.admin_ids | {ADMIN_ID}
+            return {ADMIN_ID}
         try:
             ids = {ADMIN_ID}
             for entry in list_admins_and_resellers():
-                if entry["role"] in (ROLE_OWNER, ROLE_ADMIN):
+                if entry["role"] == ROLE_OWNER:
                     ids.add(entry["user_id"])
             return ids
         except Exception:

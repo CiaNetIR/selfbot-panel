@@ -17,7 +17,8 @@ async function api(path, opts = {}) {
     const csrf = getCsrfToken();
     if (csrf) headers["X-CSRF-Token"] = csrf;
   }
-  const res = await fetch(path, {
+  const url = path.startsWith("/") ? path : "/" + path;
+  const res = await fetch(url, {
     credentials: "include",
     ...opts,
     headers,
@@ -72,11 +73,11 @@ async function login(username, password) {
   await api("/api/auth/login", {
     method: "POST", body: JSON.stringify({ username, password })
   });
-  location.href = "dashboard.html";
+  location.href = "/app/dashboard.html";
 }
 async function logout() {
   try { await api("/api/auth/logout", { method: "POST" }); } catch {}
-  location.href = "login.html";
+  location.href = "/app/login.html";
 }
 
 // ─── Sidebar layout ──────────────────────────────────────────────
@@ -125,7 +126,7 @@ async function authGuard() {
   if (location.pathname.endsWith("login.html")) return;
   const user = await checkAuth();
   if (!user) {
-    location.href = "login.html";
+    location.href = "/app/login.html";
   }
 }
 

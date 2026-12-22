@@ -108,3 +108,9 @@ dedicated_bots/
 .swarm/
 .mcp.json
 CLAUDE.md
+
+backup-password.txt
+panel-password.txt
+panel-hash.txt
+backups/
+*.bak-*
