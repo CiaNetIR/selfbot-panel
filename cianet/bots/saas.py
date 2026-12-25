@@ -526,7 +526,7 @@ class SaaSBot:
     def _role(self, user_id: int) -> str:
         return get_role(user_id, OWNER_ID)
 
-    def _user_has_logged_in_account(self, user_id: int) -> bool:
+    def _user_has_logged_in_account(self, user_id: int, cfg: dict = None) -> bool:
         """
         آیا این کاربر حداقل یک اکانت سلف دارد که خودش لاگین کرده؟
         v2.15.3 (LOGIN-UX-3): این تابع دیگر «دروازه‌ی لاگین مجدد» نیست (هارد‌بلاک
@@ -535,7 +535,8 @@ class SaaSBot:
         «لاگین‌شده» یعنی اکانتی در config.json که owner_user_id آن برابر همین
         کاربر است (چه الان روشن باشد چه خاموش/غیرفعال).
         """
-        cfg = self.sb.load_config()
+        if cfg is None:
+            cfg = self.sb.load_config()
         return any(account_belongs_to(acc, tag, user_id)
                    for tag, acc in cfg.items())
 
@@ -632,19 +633,21 @@ class SaaSBot:
         """
         if user_id == ADMIN_ID:
             return True
-        chats = get_required_chats()
-        if not chats:
-            return True
         now = time.time()
         if not force:
             cached = self._gate_cache.get(user_id)
             if cached and now - cached[0] < 60:
                 return cached[1]
-        result = True
-        for ch in chats:
-            if not await self._is_channel_member(user_id, ch["u"]):
-                result = False
-                break
+        chats = get_required_chats()
+        if not chats:
+            return True
+        if len(chats) == 1:
+            result = await self._is_channel_member(user_id, chats[0]["u"])
+        else:
+            flags = await asyncio.gather(
+                *(self._is_channel_member(user_id, ch["u"]) for ch in chats)
+            )
+            result = all(flags)
         self._gate_cache[user_id] = (now, result)
         self._prune_gate_state(now)
         return result
@@ -1078,19 +1081,15 @@ class SaaSBot:
 
         # ── وضعیت واقعی کاربر (مبنای رنگ‌ها، ترتیب دکمه‌ها و جمله‌ی راهنما) ──
         sub = get_active_subscription(uid)
-        # v2.22.1 (AUDIT-39/d#2): همان محاسبهٔ استانداردِ همهٔ جای دیگر
-        # (کارتِ حساب/لیست‌های ادمین) — قبلاً اینجا (expire-now).days خام
-        # بود که با گرد‌کردنِ به پایین، روزِ اولِ اشتراکِ ۳روزه «۲ روز»
-        # و اشتراکِ ۱روزه «۰ روز» (به‌ظاهر منقضی!) نشان می‌داد.
         days_left = _subscription_days_left(sub) if sub else None
+        cfg = self.sb.load_config()
+        has_account = self._user_has_logged_in_account(uid, cfg)
+        n_bots, n_active, _ = self._user_selfbot_stats(uid, cfg)
         if sub:
             # زیر ۳ روز مانده → زرد، تا کاربر قبل از قطع‌شدن ببیند.
             sub_state = "warn" if (days_left is not None and days_left <= 3) else "active"
         else:
             sub_state = "none"
-
-        has_account = self._user_has_logged_in_account(uid)
-        n_bots, n_active, _ = self._user_selfbot_stats(uid)
 
         # OWNER/ADMIN اشتراک لازم ندارند؛ نمایشِ «خرید اشتراک» به آن‌ها فقط
         # نویز است. نماینده مثل کاربر عادی اشتراکِ خودش را دارد.
@@ -2180,10 +2179,11 @@ class SaaSBot:
         """آیا این کاربر یک اشتراکِ واقعاً فعال (منقضی‌نشده) دارد؟"""
         return self._user_sub_status(uid)["active"]
 
-    def _user_selfbot_stats(self, uid: int) -> tuple:
+    def _user_selfbot_stats(self, uid: int, cfg: dict = None) -> tuple:
         """(کل اکانت‌ها، فعال، متوقف/خاموش) برای یک کاربر — از config.json
         با owner_user_id و وضعیت runtime (ACCOUNTS/disabled)."""
-        cfg = self.sb.load_config()
+        if cfg is None:
+            cfg = self.sb.load_config()
         total = active = stopped = 0
         for tag, acc in cfg.items():
             if not account_belongs_to(acc, tag, uid):

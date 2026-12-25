@@ -827,52 +827,107 @@ def _subscription_days_left(sub) -> int:
         return None
 
 
+_SAAS_POOL_LOCK = threading.Lock()
+_SAAS_POOL: list = []
+_SAAS_POOL_IMMEDIATE: list = []
+_SAAS_POOL_MAX = 6
+
+
+def _open_saas_conn(*, immediate: bool):
+    kwargs = {"timeout": 10, "check_same_thread": False}
+    if immediate:
+        kwargs["isolation_level"] = None
+    c = sqlite3.connect(DB_PATH, **kwargs)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA synchronous=NORMAL")
+    c.execute("PRAGMA foreign_keys=ON")
+    c.execute("PRAGMA busy_timeout=8000")
+    c.execute("PRAGMA temp_store=MEMORY")
+    c.execute("PRAGMA cache_size=-4000")
+    return c
+
+
+def _saas_checkout(*, immediate: bool):
+    pool = _SAAS_POOL_IMMEDIATE if immediate else _SAAS_POOL
+    with _SAAS_POOL_LOCK:
+        while pool:
+            c = pool.pop()
+            try:
+                if c.in_transaction:
+                    c.rollback()
+                c.execute("SELECT 1")
+                return c
+            except Exception:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+    return _open_saas_conn(immediate=immediate)
+
+
+def _saas_checkin(c, *, immediate: bool, broken: bool = False) -> None:
+    if broken:
+        try:
+            c.close()
+        except Exception:
+            pass
+        return
+    try:
+        if c.in_transaction:
+            c.rollback()
+    except Exception:
+        try:
+            c.close()
+        except Exception:
+            pass
+        return
+    pool = _SAAS_POOL_IMMEDIATE if immediate else _SAAS_POOL
+    with _SAAS_POOL_LOCK:
+        if len(pool) < _SAAS_POOL_MAX:
+            pool.append(c)
+        else:
+            c.close()
+
+
 @contextmanager
 def _conn():
     """
-    هر بار یک کانکشن تازه باز و در پایان بسته می‌شود — برای این حجم داده و
-    نرخ درخواست (چند تا کلیک ادمین/کاربر در ثانیه، نه هزاران در ثانیه)
-    نگه‌داشتن یک کانکشن دائمی سراسری فایده‌ی محسوسی ندارد و ریسک قفل‌شدن
-    هم‌زمان با فرایندهای دیگر را کم می‌کند.
+    کانکشنِ saas.db. هر بار باز کردنِ فایل و ست‌کردنِ WAL روی دیسکِ سرور
+    از خودِ کوئری کندتر بود؛ کانکشن‌های سالم به استخر برمی‌گردند.
+    تراکنش همچنان مالِ همین with است و با کانکشنِ جدا، تو در تو امن است.
     """
-    c = sqlite3.connect(DB_PATH, timeout=10)
-    c.row_factory = sqlite3.Row
-    # WAL باعث می‌شود خواندن‌های هم‌زمان با نوشتن قفل نشوند — با معماریِ
-    # «هر عملیات یک کانکشن تازه» این تنظیم اهمیت بیشتری پیدا می‌کند چون
-    # ممکن است چند هندلر Telethon هم‌زمان به دیتابیس دسترسی بخواهند.
-    c.execute("PRAGMA journal_mode=WAL")
-    c.execute("PRAGMA foreign_keys=ON")
+    c = _saas_checkout(immediate=False)
     try:
         yield c
         c.commit()
     except Exception:
-        c.rollback()
+        try:
+            c.rollback()
+        except Exception:
+            pass
+        _saas_checkin(c, immediate=False, broken=True)
         raise
-    finally:
-        c.close()
+    else:
+        _saas_checkin(c, immediate=False)
 
 
 @contextmanager
 def _conn_immediate():
-    """
-    کانکشن با BEGIN IMMEDIATE: از همان ابتدای تراکنش قفل نوشتن گرفته می‌شود،
-    پس دو فعال‌سازیِ هم‌زمان (دو thread/task) روی یک لایسنس یا روی سقفِ مشتریِ
-    یک نماینده به‌صورت سریال اجرا می‌شوند — نه موازی. برای عملیات‌هایی که
-    «چک‌کردن + مصرف + ثبت» باید اتمیک و race-safe باشند استفاده می‌شود.
-    """
-    c = sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)
-    c.row_factory = sqlite3.Row
-    c.execute("PRAGMA journal_mode=WAL")
-    c.execute("PRAGMA foreign_keys=ON")
+    c = _saas_checkout(immediate=True)
     try:
         c.execute("BEGIN IMMEDIATE")
         yield c
         c.commit()
     except Exception:
-        c.rollback()
+        try:
+            c.rollback()
+        except Exception:
+            pass
+        _saas_checkin(c, immediate=True, broken=True)
         raise
-    finally:
-        c.close()
+    else:
+        _saas_checkin(c, immediate=True)
 
 
 def _verify_rebuilt_table(c, old_tbl: str, new_tbl: str,
@@ -1554,10 +1609,37 @@ def log_action(actor_id, action: str, details: str = "") -> None:
 #  تنظیمات عمومی (شماره کارت، نام صاحب حساب و ...) — به‌جای هاردکد در کد
 # ─────────────────────────────────────────────────────
 
+# کشِ خواندن‌های داغِ هر کلیک. نوشتن‌ها همان کلید را پاک می‌کنند؛
+# TTL فقط برای ویرایشِ دستیِ دیتابیس است.
+_HOT_TTL = 30.0
+_setting_cache: dict = {}
+_role_cache: dict = {}
+_block_cache: dict = {}
+_sub_cache: dict = {}
+
+
+def _hot_fresh(hit) -> bool:
+    return bool(hit) and (time.monotonic() - hit[0]) < _HOT_TTL
+
+
+def _cache_put(cache: dict, key, value) -> None:
+    if len(cache) > 4000:
+        cache.clear()
+    cache[key] = (time.monotonic(), value)
+
+
 def get_setting(key: str, default=None):
+    hit = _setting_cache.get(key)
+    if _hot_fresh(hit):
+        found, val = hit[1]
+        return default if not found else val
     with _conn() as c:
         row = c.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-    return row["value"] if row else default
+    if row is None:
+        _cache_put(_setting_cache, key, (False, None))
+        return default
+    _cache_put(_setting_cache, key, (True, row["value"]))
+    return row["value"]
 
 
 def dedicated_bot_price() -> int:
@@ -1583,6 +1665,7 @@ def inc_setting(key: str) -> None:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, str(cur + 1)),
         )
+    _setting_cache.pop(key, None)
 
 
 def set_setting(key: str, value: str, actor_id: int = None) -> None:
@@ -1599,6 +1682,7 @@ def set_setting(key: str, value: str, actor_id: int = None) -> None:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
+    _setting_cache.pop(key, None)
     # v2.13.0: audit logging برای کلیدهای حساس — خارج از تراکنشِ settings
     # تا در صورت بروز استثنا در لاگ، تغییر settings rollback نشود.
     if _is_sensitive_setting_key(key):
@@ -1667,11 +1751,14 @@ def get_role(user_id: int, owner_id: int) -> str:
         _extra_owners = set()
     if user_id == owner_id or (_extra_owners and user_id in _extra_owners):
         return ROLE_OWNER
+    hit = _role_cache.get(user_id)
+    if _hot_fresh(hit):
+        return hit[1]
     with _conn() as c:
         row = c.execute("SELECT role FROM admins WHERE user_id = ?", (user_id,)).fetchone()
-    if row:
-        return row["role"]
-    return ROLE_USER
+    role = row["role"] if row else ROLE_USER
+    _cache_put(_role_cache, user_id, role)
+    return role
 
 
 
@@ -1687,12 +1774,14 @@ def add_admin_or_reseller(user_id: int, role: str, added_by: int, reseller_max_u
             "reseller_max_users = excluded.reseller_max_users",
             (user_id, role, added_by, reseller_max_users, _now()),
         )
+    _role_cache.pop(user_id, None)
     log_action(added_by, "add_admin_or_reseller", f"user_id={user_id}, role={role}")
 
 
 def remove_admin_or_reseller(user_id: int, removed_by=None) -> None:
     with _conn() as c:
         c.execute("DELETE FROM admins WHERE user_id = ?", (user_id,))
+    _role_cache.pop(user_id, None)
     log_action(removed_by, "remove_admin_or_reseller", f"user_id={user_id}")
 
 
@@ -1781,13 +1870,17 @@ def ensure_block_schema() -> None:
 
 
 def is_user_blocked(user_id: int) -> bool:
-    """آیا این کاربر توسط مدیریت بلاک شده؟ یک SELECT روی کلید اصلی —
-    ارزان‌تر از کارهایی که هر پیام از قبل انجام می‌دهد (مثل گیت کانال)."""
+    """آیا این کاربر توسط مدیریت بلاک شده؟"""
+    hit = _block_cache.get(user_id)
+    if _hot_fresh(hit):
+        return hit[1]
     with _conn() as c:
         row = c.execute(
             "SELECT is_blocked FROM users WHERE user_id = ?", (user_id,)
         ).fetchone()
-    return bool(row and row["is_blocked"])
+    blocked = bool(row and row["is_blocked"])
+    _cache_put(_block_cache, user_id, blocked)
+    return blocked
 
 
 def block_saas_user(target_id: int, blocked_by: int, reason: str = "") -> dict:
@@ -1816,6 +1909,7 @@ def block_saas_user(target_id: int, blocked_by: int, reason: str = "") -> dict:
             return {"ok": False, "error": "user_not_found"}
     log_action(blocked_by, "user_blocked",
                f"target={target_id}" + (f" reason={reason[:80]}" if reason else ""))
+    _block_cache.pop(target_id, None)
     return {"ok": True}
 
 
@@ -1834,6 +1928,7 @@ def unblock_saas_user(target_id: int, unblocked_by: int) -> dict:
         if cur.rowcount == 0:
             return {"ok": False, "error": "user_not_found"}
     log_action(unblocked_by, "user_unblocked", f"target={target_id}")
+    _block_cache.pop(target_id, None)
     return {"ok": True}
 
 
@@ -1911,6 +2006,7 @@ def grant_trial_if_eligible(user_id: int) -> bool:
             (user_id, trial_plan_name(days), start_str, expire_str, _now()),
         )
     log_action(user_id, "trial_granted", f"days={days}")
+    _sub_cache.pop(user_id, None)
     return True
 
 
@@ -3985,6 +4081,9 @@ async def delete_user_completely(user_id: int) -> bool:
         c.execute("DELETE FROM licenses WHERE created_by = ?", (user_id,))
         # نقش (ادمین/نماینده) کاربر حذف می‌شود
         c.execute("DELETE FROM admins WHERE user_id = ?", (user_id,))
+        _role_cache.pop(user_id, None)
+        _block_cache.pop(user_id, None)
+        _sub_cache.pop(user_id, None)
         # اگر کاربر خودش نماینده بود، مشتری‌های زیرمجموعه‌اش آزاد می‌شوند
         # (reseller_id → NULL) تا به مالکِ حذف‌شده متصل نمانند.
         c.execute("UPDATE users SET reseller_id = NULL WHERE reseller_id = ?", (user_id,))
@@ -4227,13 +4326,18 @@ def get_active_subscription(user_id: int):
     لحظه حداکثر یک ردیف active برای هر user_id وجود دارد، پس این تابع
     مبهم نیست.
     """
+    hit = _sub_cache.get(user_id)
+    if hit and (time.monotonic() - hit[0]) < 2.0:
+        return dict(hit[1]) if hit[1] else None
     with _conn() as c:
         row = c.execute(
             "SELECT * FROM subscriptions WHERE user_id = ? AND status = 'active' "
             "ORDER BY expire_date DESC LIMIT 1",
             (user_id,),
         ).fetchone()
-    return dict(row) if row else None
+    data = dict(row) if row else None
+    _cache_put(_sub_cache, user_id, data)
+    return dict(data) if data else None
 
 
 def create_subscription(user_id: int, plan: str, duration_days: int, license_id=None,
@@ -4298,6 +4402,7 @@ def create_subscription(user_id: int, plan: str, duration_days: int, license_id=
         sub_id = cur.lastrowid
 
     log_action(user_id, "create_subscription", f"plan={plan}, expire={expire_str}")
+    _sub_cache.pop(user_id, None)
     return sub_id
 
 
@@ -4364,6 +4469,7 @@ def expire_subscription(sub_id: int) -> None:
             "WHERE id = ? AND status = 'active'",
             (sub_id,),
         )
+    _sub_cache.clear()
 
 
 # ─────────────────────────────────────────────────────
@@ -9692,6 +9798,16 @@ def config_state() -> str:
 # در sync context deadlock می‌سازه.
 _CONFIG_CACHE: dict = None
 _CONFIG_CACHE_MTIME: float = 0.0
+_CONFIG_STAT_MONO: float = 0.0
+
+
+def _copy_json(obj):
+    """کپیِ مستقل برای JSON (dict/list). از deepcopy سبک‌تر است."""
+    if isinstance(obj, dict):
+        return {k: _copy_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_copy_json(v) for v in obj]
+    return obj
 
 
 def load_config() -> dict:
@@ -9710,7 +9826,12 @@ def load_config() -> dict:
     CPU sync می‌خورد. حالا فقط اگه mtime فایل تغییر کرده باشه، re-parse
     می‌کنیم.
     """
-    global _config_state, _CONFIG_CACHE, _CONFIG_CACHE_MTIME
+    global _config_state, _CONFIG_CACHE, _CONFIG_CACHE_MTIME, _CONFIG_STAT_MONO
+    now_mono = time.monotonic()
+    if (_CONFIG_CACHE is not None and _config_state == CONFIG_VALID
+            and now_mono - _CONFIG_STAT_MONO < 0.25):
+        return _copy_json(_CONFIG_CACHE)
+    _CONFIG_STAT_MONO = now_mono
     if not os.path.exists(CONFIG_FILE):
         _config_state = CONFIG_MISSING
         _CONFIG_CACHE = None
@@ -9731,11 +9852,7 @@ def load_config() -> dict:
             and getattr(load_config, "_cache_size", None) == size:
         _config_state = CONFIG_VALID
         # یک کپی برگردون تا caller نتونه کش رو mutate کنه
-        # v2.12.28 (HUNT-5 #2): deepcopy به‌جای shallow dict() — قبلاً
-        # inner dict ها با cache اشتراک داشتن و mutation آن‌ها cache رو
-        # خراب می‌کرد. حالا deepcopy کپیِ مستقل می‌سازه.
-        import copy as _copy_mod
-        return _copy_mod.deepcopy(_CONFIG_CACHE)
+        return _copy_json(_CONFIG_CACHE)
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
             cfg = json.load(f)
@@ -9745,9 +9862,7 @@ def load_config() -> dict:
         _CONFIG_CACHE = cfg
         _CONFIG_CACHE_MTIME = mtime
         load_config._cache_size = size
-        # v2.12.28: deepcopy
-        import copy as _copy_mod2
-        return _copy_mod2.deepcopy(cfg)
+        return _copy_json(cfg)
     except Exception as e:
         _config_state = CONFIG_INVALID
         _CONFIG_CACHE = None
@@ -10160,8 +10275,9 @@ def save_config(cfg: dict) -> bool:
         # اگه مستقیم cache رو update کنیم، یه round-trip به disk ذخیره
         # می‌کنیم. ولی save_config گهگاه صدا زده می‌شه، پس performance
         # اهمیت چندانی نداره — invalidation کافیه.
-        global _CONFIG_CACHE, _CONFIG_CACHE_MTIME
-        _CONFIG_CACHE = cfg
+        global _CONFIG_CACHE, _CONFIG_CACHE_MTIME, _CONFIG_STAT_MONO
+        _CONFIG_CACHE = _copy_json(cfg)
+        _CONFIG_STAT_MONO = time.monotonic()
         try:
             _CONFIG_CACHE_MTIME = os.path.getmtime(CONFIG_FILE)
         except OSError:
