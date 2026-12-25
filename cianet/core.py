@@ -2064,9 +2064,12 @@ REPORTER_MULTI_MAX_ACCOUNTS = 15   # سقفِ امنِ اکانت‌های شر�
 
 
 def reporter_multi_account() -> bool:
-    """v2.21.0: سوییچِ حالتِ چنداکانتهٔ مالک (پیش‌فرض روشن — خواستهٔ
-    صریحِ مالک در ۲۰۲۶-10-22). خاموش یعنی رفتارِ v2.20.0: فقط اکانتِ
-    خودِ کاربرِ گزارش‌دهنده."""
+    """چند اکانتِ خودِ همان کاربر (نه اکانت مشتری‌های دیگر).
+
+    تا قبل از این فیکس، روشن‌بودنِ این سوییچ بسته را با همهٔ اکانت‌های
+    در حال اجرای سرور شلیک می‌کرد — بدون رضایت صاحب آن اکانت‌ها.
+    پیش‌فرض تنظیمات همچنان مقدار ذخیره‌شدهٔ مالک است؛ محدودهٔ شلیک عوض شده.
+    """
     return str(get_setting(REPORTER_MULTI_SETTING, "1")).strip() == "1"
 
 
@@ -5802,22 +5805,10 @@ def _encrypt_file_inplace(path: str, password: str) -> bool:
     if not password:
         return False
     try:
-        import base64
-        from cryptography.fernet import Fernet
-        from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-        salt = os.urandom(16)
-        kdf = PBKDF2HMAC(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            iterations=100_000,
-        )
-        key = base64.urlsafe_b64encode(kdf.derive(password.encode("utf-8")))
-        fernet = Fernet(key)
+        from cianet.backup_crypto import encrypt_backup
         with open(path, "rb") as src:
             plain = src.read()
-        enc = b"CNB1" + salt + fernet.encrypt(plain)
+        enc = encrypt_backup(plain, password)
         with open(tmp_enc, "wb") as dst:
             dst.write(enc)
         os.replace(tmp_enc, path)
@@ -5846,22 +5837,8 @@ def _decrypt_cnb1_to_temp(enc_path: str, password: str):
     try:
         with open(enc_path, "rb") as src:
             data = src.read()
-        if len(data) < 24 or data[:4] != b"CNB1":
-            return None
-        salt = data[4:20]
-        token = data[20:]
-        import base64
-        from cryptography.fernet import Fernet
-        from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-        kdf = PBKDF2HMAC(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            iterations=100_000,
-        )
-        key = base64.urlsafe_b64encode(kdf.derive(password.encode("utf-8")))
-        plain = Fernet(key).decrypt(token)
+        from cianet.backup_crypto import decrypt_backup
+        plain = decrypt_backup(data, password)
         _fd, tmp = tempfile.mkstemp(prefix="restore_dec_", suffix=".zip")
         with os.fdopen(_fd, "wb") as dst:
             dst.write(plain)
@@ -6245,7 +6222,7 @@ def _rollback_from_emergency(emergency_zip: str, restored: list,
             _emg_magic = _emg_f.read(4)
     except OSError:
         _emg_magic = b""
-    if _emg_magic == b"CNB1":
+    if _emg_magic in (b"CNB1", b"CNB2"):
         _emg_plain = _decrypt_cnb1_to_temp(
             emergency_zip,
             os.environ.get("CIANET_BACKUP_PASS", "").strip(),
@@ -11823,6 +11800,14 @@ async def main():
             await add_account()
             cfg = load_config()
 
+    # سوکت لایو برای وقتی پنل وب پروسهٔ جداست (uvicorn systemd).
+    global _PANEL_IPC_TASK
+    if not IS_DEDICATED_BOT and (
+        _PANEL_IPC_TASK is None or _PANEL_IPC_TASK.done()
+    ):
+        _PANEL_IPC_TASK = _spawn_bg(_run_panel_ipc(), "panel_ipc")
+        print("🔌 [panel_ipc] سوکت کنترل لایو برای پنل وب شروع شد")
+
     # v2.8.6 BUGFIX: embed panel در همه‌ی حالت‌ها شروع می‌شه، نه فقط "all".
     # این تضمین می‌کنه که اگه کاربر `python main.py <tag>` یا interactive
     # اجرا کنه، پنل وب هم بالا بیاد.
@@ -11948,6 +11933,138 @@ def _run_forever():
             time.sleep(wait_time)
 
 
+async def _panel_ipc_dispatch(req: dict) -> dict:
+    """دستورهای لایو پنل وب. مالکیت اکانت همین‌جا دوباره چک می‌شود."""
+    from cianet.panel_ipc import classify_chat_entity
+
+    op = str(req.get("op") or "")
+    try:
+        uid = int(req.get("uid"))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "bad_request"}
+    if op == "ping":
+        return {"ok": True}
+
+    def _bot_client(tag: str):
+        entry = ACCOUNTS.get(tag)
+        bot = getattr(entry, "bot", None) if entry else None
+        client = getattr(bot, "client", None) if bot else None
+        connected = False
+        try:
+            connected = bool(client and client.is_connected())
+        except Exception:
+            connected = False
+        return entry, bot, client, connected
+
+    if op == "states":
+        cfg = load_config()
+        mine = accounts_of_user(cfg, uid)
+        states = {}
+        for tag in mine:
+            entry, bot, client, connected = _bot_client(tag)
+            my_id = getattr(bot, "my_id", None) if bot else None
+            if connected and my_id:
+                states[tag] = {"state": "ready", "my_id": my_id}
+            elif entry is not None:
+                states[tag] = {"state": "starting"}
+            else:
+                states[tag] = {"state": "absent"}
+        return {"ok": True, "states": states}
+
+    tag = req.get("tag")
+    if not isinstance(tag, str) or not tag:
+        return {"ok": False, "error": "bad_request"}
+    cfg = load_config()
+    acc = cfg.get(tag)
+    if not isinstance(acc, dict) or not account_belongs_to(acc, tag, uid):
+        return {"ok": False, "error": "forbidden"}
+    _entry, _bot, client, connected = _bot_client(tag)
+    if not connected:
+        return {"ok": False, "error": "not_connected"}
+
+    if op == "get_me":
+        me = await client.get_me()
+        return {
+            "ok": True,
+            "me": {
+                "first_name": getattr(me, "first_name", None),
+                "last_name": getattr(me, "last_name", None),
+                "username": getattr(me, "username", None),
+                "phone": getattr(me, "phone", None),
+                "has_photo": bool(getattr(me, "photo", None)),
+            },
+        }
+    if op == "dialogs":
+        try:
+            limit = int(req.get("limit") or 50)
+        except (TypeError, ValueError):
+            limit = 50
+        limit = max(1, min(limit, 200))
+        chats = []
+        async for dialog in client.iter_dialogs(limit=limit):
+            entity = dialog.entity
+            name = getattr(entity, "title", None) or getattr(entity, "first_name", None) or "?"
+            chats.append({
+                "id": dialog.id,
+                "name": name,
+                "username": getattr(entity, "username", None),
+                "type": classify_chat_entity(entity),
+                "last_message_date": dialog.date.isoformat() if dialog.date else None,
+                "unread": dialog.unread_count or 0,
+            })
+        return {"ok": True, "chats": chats}
+    if op == "messages":
+        try:
+            chat_id = int(req.get("chat_id"))
+            limit = int(req.get("limit") or 50)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "bad_request"}
+        limit = max(1, min(limit, 200))
+        entity = await client.get_entity(chat_id)
+        messages = []
+        async for msg in client.iter_messages(entity, limit=limit):
+            sender_name = "?"
+            if msg.sender:
+                sender_name = (
+                    getattr(msg.sender, "first_name", None)
+                    or getattr(msg.sender, "title", None)
+                    or "?"
+                )
+            messages.append({
+                "id": msg.id,
+                "text": msg.text or "",
+                "date": msg.date.isoformat() if msg.date else None,
+                "sender_id": msg.sender_id,
+                "sender_name": sender_name,
+                "out": bool(msg.out),
+            })
+        messages.reverse()
+        return {"ok": True, "messages": messages}
+    if op == "send":
+        text = req.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return {"ok": False, "error": "bad_request"}
+        if len(text) > 4096:
+            return {"ok": False, "error": "too_large"}
+        try:
+            chat_id = int(req.get("chat_id"))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "bad_request"}
+        entity = await client.get_entity(chat_id)
+        result = await client.send_message(entity, text)
+        return {
+            "ok": True,
+            "message_id": result.id,
+            "date": result.date.isoformat() if result.date else None,
+        }
+    return {"ok": False, "error": "bad_request"}
+
+
+async def _run_panel_ipc() -> None:
+    from cianet.panel_ipc import serve
+    await serve(DATA_DIR, _panel_ipc_dispatch)
+
+
 # ─── v2.8.5: Embed Web Panel into selfbot process ─────────────────────
 # این تابع uvicorn را در همین event loop اجرا می‌کند تا web panel
 # دسترسی مستقیم به ACCOUNTS dict و Telethon clients داشته باشد.
@@ -11986,6 +12103,7 @@ async def _embed_web_panel(host: str = "127.0.0.1", port: int = 8000):
 # (حالت interactive) یا restart دوباره spawn نکند.
 _SCHEDULED_MESSAGE_LOOP_TASK = None
 _EMBED_PANEL_TASK = None
+_PANEL_IPC_TASK = None
 
 
 # v2.10.0: حلقه‌ی ارسال پیام‌های زمان‌بندی‌شده

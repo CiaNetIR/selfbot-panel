@@ -691,30 +691,34 @@ def _user_client(saas_bot, uid: int):
 
 
 def _burst_pool(saas_bot, uid: int, target_id=None):
-    """اکانت‌های شلیک‌کنندهٔ بسته — v2.21.0 (چنداکانتهٔ همزمان).
+    """فقط اکانت‌های در حال اجرای خودِ همین کاربر.
 
-    ترتیب: اکانتِ خودِ کاربر اول (اگر روشن است)، بعدِ همهٔ اکانت‌های در
-    حالِ اجرای سیستم (اگر حالتِ چنداکانتهٔ مالک روشن باشد). کلاینتِ
-    تکراری حذف می‌شود، خودِ هدف هرگز شلیک نمی‌کند (اگر اتفاقی در سیستم
-    لاگین باشد) و سقفِ امنِ REPORTER_MULTI_MAX_ACCOUNTS رعایت می‌شود.
-    خروجی: [(label, client, is_own)] — label فقط برای لاگ/دیباگ است.
+    حالت چنداکانته دیگر اکانت مشتری‌های دیگر را وارد بسته نمی‌کند.
+    خاموش: اولین اکانتِ خودِ کاربر. روشن: همهٔ اکانت‌های خودِ او تا سقف امن.
     """
-    from cianet.core import (REPORTER_MULTI_MAX_ACCOUNTS,
-                             reporter_multi_account, running_report_clients)
-    own_tag, own_client = _user_client(saas_bot, uid)
+    from cianet.core import (ACCOUNTS, REPORTER_MULTI_MAX_ACCOUNTS,
+                             accounts_of_user, is_running, reporter_multi_account)
+    try:
+        cfg = saas_bot.sb.load_config()
+    except Exception:
+        return []
     pool, seen = [], set()
-    if own_client is not None:
-        pool.append((own_tag or "own", own_client, True))
-        seen.add(id(own_client))
-    if reporter_multi_account():
-        for tag, client, _my_id in running_report_clients(
-                exclude_ids=[target_id] if target_id else None):
-            if id(client) in seen:
-                continue
-            pool.append((tag, client, False))
-            seen.add(id(client))
-            if len(pool) >= REPORTER_MULTI_MAX_ACCOUNTS:
-                break
+    multi = reporter_multi_account()
+    for tag in accounts_of_user(cfg, uid):
+        if not is_running(tag):
+            continue
+        entry = ACCOUNTS.get(tag)
+        bot = getattr(entry, "bot", None) if entry else None
+        client = getattr(bot, "client", None) if bot else None
+        if client is None or id(client) in seen:
+            continue
+        my_id = getattr(bot, "my_id", None)
+        if target_id is not None and my_id is not None and my_id == target_id:
+            continue
+        pool.append((tag, client, True))
+        seen.add(id(client))
+        if not multi or len(pool) >= REPORTER_MULTI_MAX_ACCOUNTS:
+            break
     return pool
 
 
@@ -769,9 +773,9 @@ async def render_reporter_page(event, saas_bot) -> None:
         "با رسید، تاریخچه و سهمیه‌ی شفاف.",
         "",
         "**📋 قوانینِ ساده:**",
-        ("👥 گزارش‌ها با **همهٔ اکانت‌های فعالِ سیستم** شلیک می‌شوند — همزمان"
+        ("👥 گزارش با **همهٔ اکانت‌های خودت** که روشن هستند شلیک می‌شود"
          if reporter_multi_account() else
-         "👤 گزارش‌ها فقط با **اکانتِ خودِ تو** ارسال می‌شوند"),
+         "👤 گزارش فقط با **اولین اکانتِ روشنِ خودت** ارسال می‌شود"),
         f"🔥 **حالتِ اسپم:** با یک تأیید، کلِ سهمیه‌ی باقی‌مانده",
         "      پشت‌سرهم روی همان هدف شلیک می‌شود",
         f"⏳ هر هدف تا **{fa_digits(dup_h)} ساعت** فقط یک‌بار قابل گزارشِ مجدد است",
@@ -989,7 +993,7 @@ async def _page_owner(event, saas_bot, uid: int) -> None:
                              REPORTER_DUP_MAX, REPORTER_DUP_MIN,
                              fa_digits, reporter_daily_cap, reporter_dup_hours,
                              reporter_enabled, reporter_multi_account,
-                             reporter_stats, running_report_clients)
+                             reporter_stats)
     on = reporter_enabled()
     multi = reporter_multi_account()
     cap = reporter_daily_cap()
@@ -999,8 +1003,7 @@ async def _page_owner(event, saas_bot, uid: int) -> None:
                  for k, v in sorted(st["by_category"].items())] or ["• هنوز گزارشی ثبت نشده"]
     body = [
         f"**وضعیت:** {'🟢 روشن' if on else '🔴 خاموش'} (پیش‌فرض: روشن)",
-        f"**چنداکانتهٔ همزمان:** {'🟢 روشن' if multi else '🔴 خاموش'} "
-        f"({fa_digits(len(running_report_clients()))} اکانتِ فعال)",
+        f"**چنداکانته:** {'🟢 روشن — فقط اکانت‌های خودِ همان کاربر' if multi else '🔴 خاموش — فقط اولین اکانتِ کاربر'}",
         "",
         "**⚖️ محدودیت‌ها (قابلِ تنظیم):**",
         f"• سقفِ روزانه‌ی هر کاربر: **{fa_digits(cap)}** گزارش "
@@ -1709,10 +1712,8 @@ async def handle_reporter_text(event, saas_bot, wiz: dict) -> bool:
 
     tag, client = _user_client(saas_bot, uid)
     if client is None and reporter_multi_account():
-        # v2.21.0: اکانتِ خودِ کاربر خاموش است ولی حالتِ چنداکانته روشن
-        # است — هر اکانتِ فعالِ دیگری می‌تواند هدف را برایِ شروعِ جریان
-        # چک کند (بسته بعداً از همهٔ اکانت‌های فعال شلیک می‌شود).
-        for ctag, cclient, _my in running_report_clients():
+        # فقط بقیهٔ اکانت‌های خودِ همین کاربر — نه اکانت‌های مشتری‌های دیگر.
+        for ctag, cclient, _own in _burst_pool(saas_bot, uid):
             tag, client = ctag, cclient
             break
     if client is None:
@@ -1720,9 +1721,9 @@ async def handle_reporter_text(event, saas_bot, wiz: dict) -> bool:
         if reporter_multi_account():
             await event.respond(
                 UI.screen("❌ اکانتی در حالِ اجرا نیست",
-                          body=["هیچ اکانتِ در حالِ اجرایی در دسترس نیست — نه اکانتِ خودِ شما و نه اکانتِ فعالِ دیگری.",
+                          body=["هیچ‌کدام از اکانت‌های خودِ شما در حال اجرا نیست.",
                                 "از «🔊 مدیریت اکانت‌ها» اکانت‌تان را روشن کنید و دوباره بیایید."],
-                          hint="حالتِ چنداکانته روشن است؛ به‌محضِ روشن‌شدنِ هر اکانتی، ارسال ممکن می‌شود."),
+                          hint="حالت چنداکانته فقط بین اکانت‌های خودِ شماست، نه اکانت دیگران."),
                 buttons=_back_row(),
             )
         else:

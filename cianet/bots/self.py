@@ -106,6 +106,7 @@ except ImportError:
     resource = None
 
 # کلاس‌های هم‌خانواده / توابعِ جابه‌جا‌شده
+from cianet.cmdnorm import group_command_allowed, normalize_self_command
 from cianet.bots.saas import _deliver_via_bot
 
 
@@ -3408,16 +3409,17 @@ class SelfBot:
         )
 
     async def _handle(self, event, text: str):
+        text = normalize_self_command(text)
         if not text:
             return
         # M-11: دستورات مدیریتی سلف در چت‌های گروهی/کانال عمومی اجرا نشوند (مگر دستورات ریپلای/ابزار مجاز)
-        _GROUP_SAFE_CMDS = {
+        _GROUP_SAFE_CMDS = frozenset({
             "پینگ", "ping", "تایم", "time", "ایدی", "بلاک", "آنبلاک", "ذخیره",
             "فوروارد", "مشخصات", "سنجاق", "دشمن روشن", "دشمن خاموش",
             "سکوت پیوی روشن", "سکوت پیوی خاموش", "انتخاب تبچی",
             *_DICE_MAP.keys(), *_PRICE_MAP.keys(), "طلا",
-        }
-        if (event.is_group or event.is_channel) and text not in _GROUP_SAFE_CMDS and not text.startswith(("حذف", "انتخاب تبچی")):
+        })
+        if (event.is_group or event.is_channel) and not group_command_allowed(text, _GROUP_SAFE_CMDS):
             return
 
         parts = text.split()

@@ -7043,7 +7043,7 @@ class SaaSBot:
         _is_cnb1 = False
         try:
             with open(tmp, "rb") as _f:
-                _is_cnb1 = _f.read(4) == b"CNB1"
+                _is_cnb1 = _f.read(4) in (b"CNB1", b"CNB2")
         except Exception:
             pass
         if _is_cnb1:

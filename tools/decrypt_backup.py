@@ -1,33 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ابزار رمزگشایی فایل بکاپ CiaNet (پشتیبانی از قالب PBKDF2+Fernet CNB1 و قالب قدیمی)."""
-import base64
+"""ابزار رمزگشایی بکاپ CiaNet (CNB2، CNB1 و قالب قدیمی)."""
 import getpass
-import hashlib
 import os
 import sys
-from cryptography.fernet import Fernet
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from cianet.backup_crypto import decrypt_backup as _decrypt
 
 
 def decrypt_backup(input_path: str, output_path: str, password: str) -> None:
     with open(input_path, "rb") as f:
         data = f.read()
-    if data.startswith(b"CNB1"):
-        salt = data[4:20]
-        token = data[20:]
-        kdf = PBKDF2HMAC(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            iterations=100_000,
-        )
-        key = base64.urlsafe_b64encode(kdf.derive(password.encode("utf-8")))
-    else:
-        token = data
-        key = base64.urlsafe_b64encode(hashlib.sha256(password.encode("utf-8")).digest())
-    plain = Fernet(key).decrypt(token)
+    plain = _decrypt(data, password)
     with open(output_path, "wb") as out:
         out.write(plain)
     os.chmod(output_path, 0o600)

@@ -154,6 +154,7 @@ SESSION_SECRET = os.environ.get("PANEL_SESSION_SECRET", "") or secrets.token_hex
 # cookie auth uses opaque tokens stored in _sessions dict (server-side), so
 # SESSION_SECRET is NOT used — but reserved for HMAC-signed cookies in future.
 SESSION_TTL_SEC = 8 * 3600  # 8 hours
+USER_SESSION_TTL_SEC = 24 * 3600  # 24 hours
 # v2.23.6 (AUDIT-43 43-d#11): Secure cookie با env قابل تنظیم — قبلاً
 # hardcoded True با کامنتِ خلافش («در production روی True»)؛ دیپلویِ
 # HTTP-only بدونِ TLS-terminator اصلاً نمی‌توانست لاگین کند (مرورگر
@@ -187,28 +188,123 @@ DATA_DIR = _main().DATA_DIR if hasattr(_main(), 'DATA_DIR') else (_PROJECT_DIR /
 SAAS_DB = _main().DB_PATH if hasattr(_main(), 'DB_PATH') else (DATA_DIR / "saas.db")
 
 
-# ─── Session store (in-memory) ───────────────────────────────────────
-# در production به‌تر است در Redis ذخیره بشه ولی برای single-instance اون
-# پنل کافیه. در صورت restart، session‌ها expire می‌شن (کاربر دوباره login کنه).
-_sessions: Dict[str, float] = {}  # token -> created_at
+# ─── Session store (SQLite + cache) ─────────────────────────────────
+# توکن در کوکی است. csrf / user_id / active_tag در panel_sessions.db
+# می‌ماند تا ری‌استارت uvicorn نشست را پرت نکند و دو پروسه هم‌خوان بمانند.
+_sessions: Dict[str, float] = {}
+_sessions_with_csrf: Dict[str, dict] = {}
+_user_sessions: Dict[str, dict] = {}
 
-# v2.13.0 (DEBUG-2 CSRF): per-session CSRF tokens for double-submit cookie pattern.
-# جلسات جدید (بعد از پچ) هم در _sessions و هم در این dict هستند. legacy
-# session‌ها (قبل از پچ) فقط در _sessions هستند — v2.14.2 (BUG-11w/§13.3):
-# require_csrf برایشان 403 برمی‌گرداند (چون cianet_csrf_token cookie ندارند).
-_sessions_with_csrf: Dict[str, dict] = {}  # token -> {"created_at": float, "csrf": str}
+
+def _sessions_db() -> str:
+    from cianet.panel_sessions import db_path
+    data = getattr(_main(), "DATA_DIR", None) or str(_PROJECT_DIR)
+    return db_path(str(data))
+
+
+def _persist_admin_session(token: str) -> None:
+    try:
+        from cianet import panel_sessions as ps
+        s = _sessions_with_csrf[token]
+        ps.put(_sessions_db(), token, "admin", s["csrf"], s["created_at"])
+    except Exception as e:
+        print(f"⛔ [session] persist admin failed: {type(e).__name__}: {e}")
+
+
+def _persist_user_session(token: str) -> None:
+    try:
+        from cianet import panel_sessions as ps
+        s = _user_sessions[token]
+        ps.put(
+            _sessions_db(), token, "user", s["csrf"], s["created_at"],
+            user_id=s.get("user_id"),
+            active_tag=s.get("active_tag"),
+            live_started_at=s.get("live_started_at"),
+        )
+    except Exception as e:
+        print(f"⛔ [session] persist user failed: {type(e).__name__}: {e}")
+
+
+def _drop_admin_session(token: str) -> None:
+    _sessions.pop(token, None)
+    _sessions_with_csrf.pop(token, None)
+    try:
+        from cianet import panel_sessions as ps
+        ps.delete(_sessions_db(), token)
+    except Exception as e:
+        print(f"⛔ [session] delete admin failed: {type(e).__name__}: {e}")
+
+
+def _drop_user_session(token: str) -> None:
+    _user_sessions.pop(token, None)
+    try:
+        from cianet import panel_sessions as ps
+        ps.delete(_sessions_db(), token)
+    except Exception as e:
+        print(f"⛔ [session] delete user failed: {type(e).__name__}: {e}")
+
+
+def _load_admin_session(token: str):
+    cached = _sessions_with_csrf.get(token)
+    if cached:
+        if time.time() - cached["created_at"] > SESSION_TTL_SEC:
+            _drop_admin_session(token)
+            return None
+        return cached
+    try:
+        from cianet import panel_sessions as ps
+        row = ps.get(_sessions_db(), token)
+    except Exception as e:
+        print(f"⛔ [session] read admin failed: {type(e).__name__}: {e}")
+        return None
+    if not row or row.get("kind") != "admin":
+        return None
+    from cianet import panel_sessions as ps
+    if ps.expired(row, time.time(), SESSION_TTL_SEC, USER_SESSION_TTL_SEC):
+        _drop_admin_session(token)
+        return None
+    loaded = {"created_at": float(row["created_at"]), "csrf": row["csrf"]}
+    _sessions[token] = loaded["created_at"]
+    _sessions_with_csrf[token] = loaded
+    return loaded
+
+
+def _load_user_session(token: str):
+    try:
+        from cianet import panel_sessions as ps
+        row = ps.get(_sessions_db(), token)
+    except Exception as e:
+        print(f"⛔ [session] read user failed: {type(e).__name__}: {e}")
+        cached = _user_sessions.get(token)
+        if not cached or time.time() - cached["created_at"] > USER_SESSION_TTL_SEC:
+            return None
+        return cached
+    if not row or row.get("kind") != "user":
+        _user_sessions.pop(token, None)
+        return None
+    from cianet import panel_sessions as ps
+    if ps.expired(row, time.time(), SESSION_TTL_SEC, USER_SESSION_TTL_SEC):
+        _drop_user_session(token)
+        return None
+    loaded = {
+        "user_id": int(row["user_id"]),
+        "created_at": float(row["created_at"]),
+        "csrf": row["csrf"],
+    }
+    if row.get("active_tag"):
+        loaded["active_tag"] = row["active_tag"]
+    if row.get("live_started_at") is not None:
+        loaded["live_started_at"] = float(row["live_started_at"])
+    _user_sessions[token] = loaded
+    return loaded
 
 
 def _create_session() -> str:
-    # v2.23.5 (AUDIT-43 43-d#4): session همیشه با CSRF ساخته می‌شود — قبلاً
-    # فقط در _sessions می‌نوشت و auth_login جداگانه در _sessions_with_csrf
-    # می‌گذاشت؛ هر فراخوانِ آیندهٔ _create_session بدونِ آن بخشِ دوم، شاخهٔ
-    # legacy را «مسلح» می‌کرد (توکن معتبر بدونِ csrf → str(None) با هدرِ
-    # literal «None» پاس می‌شد). حالا هر دو store اتمیک پر می‌شوند.
     token = secrets.token_urlsafe(32)
-    csrf_token = secrets.token_urlsafe(32)
-    _sessions[token] = time.time()
-    _sessions_with_csrf[token] = {"created_at": time.time(), "csrf": csrf_token}
+    now = time.time()
+    _sessions[token] = now
+    _sessions_with_csrf[token] = {"created_at": now, "csrf": secrets.token_urlsafe(32)}
+    _persist_admin_session(token)
     return token
 
 
@@ -216,62 +312,33 @@ def _valid_session(request: Request) -> bool:
     token = request.cookies.get("cianet_panel_session")
     if not token:
         return False
-    created = _sessions.get(token)
-    if not created:
-        return False
-    if time.time() - created > SESSION_TTL_SEC:
-        _sessions.pop(token, None)
-        return False
-    return True
+    return _load_admin_session(token) is not None
 
 
 def _valid_session_with_csrf(request: Request) -> tuple:
-    """Returns (valid: bool, csrf_token: str or None).
-
-    v2.13.0 (DEBUG-2 CSRF): برای state-changing endpoints که نیاز به CSRF
-    validation دارند. هم در _sessions_with_csrf (جلسات جدید با CSRF) و هم
-    در _sessions (legacy session‌های بدون CSRF) رو چک می‌کنه تا backward-compat
-    حفظ بشه. اگه session جدید بود، csrf token ذخیره‌شده برمی‌گرده. اگه legacy
-    بود، None برمی‌گرده و require_csrf با 403 رد می‌کنه (§13.3 — v2.14.2).
-    """
     token = request.cookies.get("cianet_panel_session")
     if not token:
         return False, None
-    # Check CSRF-enabled session store first (new sessions after patch)
-    sess = _sessions_with_csrf.get(token)
-    if sess:
-        if time.time() - sess["created_at"] > SESSION_TTL_SEC:
-            _sessions_with_csrf.pop(token, None)
-            _sessions.pop(token, None)
-            return False, None
-        return True, sess.get("csrf")
-    # v2.23.5 (AUDIT-43 43-d#4): شاخهٔ legacy حذف شد — قبلاً توکنِ فقط-در
-    # _sessions به‌صورتِ (True, None) قبول می‌شد و require_csrf با هدرِ
-    # literal «None» + هر cookie ای عبور می‌کرد (fail-open اثبات‌شدهٔ ممیزی؛
-    # امروز غیرقابل‌دسترس چون auth_login هر دو store را می‌نویسد ولی
-    # یک caller آیندهٔ _create_session کافی بود). حالا چنین توکنی
-    # fail-closed رد می‌شود: هر session معتبر باید csrf داشته باشد.
-    _sessions.pop(token, None)  # بقایای legacy — پاک و رد
-    return False, None
+    sess = _load_admin_session(token)
+    if not sess:
+        return False, None
+    return True, sess.get("csrf")
 
 
 def _invalidate_session(request: Request) -> None:
     token = request.cookies.get("cianet_panel_session")
     if token:
-        _sessions.pop(token, None)
-        # v2.13.0 (DEBUG-2 CSRF): also drop the CSRF-enabled session entry
-        _sessions_with_csrf.pop(token, None)
+        _drop_admin_session(token)
 
-
-# ─── License-based user auth (separate from admin) ─────────────
-# برای GitHub Pages site: کاربر با کد لایسنس لاگین می‌کنه (نه یوزر/پسورد).
-# این session جداست از admin session تا تداخل نداشته باشند.
-_user_sessions: Dict[str, dict] = {}  # token -> {user_id, created_at}
-USER_SESSION_TTL_SEC = 24 * 3600  # 24 hours
 
 def _create_user_session(user_id: int) -> str:
     token = secrets.token_urlsafe(32)
-    _user_sessions[token] = {"user_id": user_id, "created_at": time.time()}
+    _user_sessions[token] = {
+        "user_id": user_id,
+        "created_at": time.time(),
+        "csrf": secrets.token_urlsafe(32),
+    }
+    _persist_user_session(token)
     return token
 
 
@@ -279,27 +346,35 @@ def _get_user_id_from_session(request: Request) -> Optional[int]:
     token = request.cookies.get("cianet_user_session")
     if not token:
         return None
-    s = _user_sessions.get(token)
-    if not s or time.time() - s["created_at"] > USER_SESSION_TTL_SEC:
+    s = _load_user_session(token)
+    if not s:
         return None
     uid = s["user_id"]
-    # v2.23.5 (AUDIT-43 43-d#7): بلاک‌شدنِ کاربر در طولِ session بلافاصله
-    # اعمال می‌شود — قبلاً is_blocked فقط موقعِ لاگین چک می‌شد و کاربرِ
-    # بلاک‌شده تا ۲۴ ساعت (TTL) به پنلِ کاربری (کیف پول/پرداخت/سشنِ زنده)
-    # دسترسی داشت. این یک SELECT ارزان روی PK است (core.is_user_blocked).
-    try:
-        from cianet.core import is_user_blocked
-        if is_user_blocked(uid):
-            _user_sessions.pop(token, None)
-            return None
-    except Exception:
-        pass  # خطای لحظه‌ای DB نباید session را بیاندازد (fail-open نرم)
+    blocked = None
+    last_err = None
+    for _try in range(2):
+        try:
+            from cianet.core import is_user_blocked
+            blocked = bool(is_user_blocked(uid))
+            last_err = None
+            break
+        except Exception as e:
+            last_err = e
+            time.sleep(0.05)
+    if last_err is not None:
+        print(f"⛔ [session] block-check failed closed: {type(last_err).__name__}")
+        return None
+    if blocked:
+        _drop_user_session(token)
+        return None
     return uid
+
 
 def _invalidate_user_session(request: Request) -> None:
     token = request.cookies.get("cianet_user_session")
     if token:
-        _user_sessions.pop(token, None)
+        _drop_user_session(token)
+
 
 def require_user_auth(request: Request) -> int:
     """Returns user_id if authenticated, else raises 401."""
@@ -407,34 +482,32 @@ def _persist_rate_limit_db(key: str, now_ts: float, window_sec: float = 900.0) -
         return 0
 
 
-def _count_rate_limit_db(key: str, now_ts: float, window_sec: float = 300.0) -> int:
-    """F-03: شمارش فقط-خواندنی شکست‌های لاگین در DB (بدون INSERT) — برای
-    چکِ آغاز تلاش، تا ثبتِ هر تلاش موفق/ناموفق در DB نیفتد."""
-    try:
-        m = _main()
-        with m._conn() as c:
-            c.execute("CREATE TABLE IF NOT EXISTS login_rate_limits (k TEXT, ts REAL)")
-            return int(c.execute(
-                "SELECT COUNT(*) FROM login_rate_limits WHERE k = ? AND ts > ?",
-                (key, now_ts - window_sec),
-            ).fetchone()[0])
-    except Exception:
-        return 0
+def _count_rate_limit_db(key: str, now_ts: float, window_sec: float = 300.0):
+    """تعداد شکست‌ها. None یعنی DB قابل خواندن نیست و caller باید fail-closed شود."""
+    last = None
+    for attempt in range(3):
+        try:
+            m = _main()
+            with m._conn() as c:
+                c.execute("CREATE TABLE IF NOT EXISTS login_rate_limits (k TEXT, ts REAL)")
+                return int(c.execute(
+                    "SELECT COUNT(*) FROM login_rate_limits WHERE k = ? AND ts > ?",
+                    (key, now_ts - window_sec),
+                ).fetchone()[0])
+        except Exception as e:
+            last = e
+            time.sleep(0.05 * (attempt + 1))
+    print(f"⛔ [login] rate-limit read failed closed: {type(last).__name__}")
+    return None
 
 
 # ─── Password verification (bcrypt) ──────────────────────────────────
 def _verify_password(plain: str, hashed: str) -> bool:
-    """
-    Verify password against hash. Supports:
-      - bcrypt (default): $2b$... hash format from passlib
-      - sha256 fallback: "sha256:hexdigest" format from install_panel.sh
-        when passlib/bcrypt C extension fails to install
-    """
+    """فقط bcrypt. قالب sha256: از نصب‌های قدیمی عمداً رد می‌شود."""
     if not hashed:
         return False
     if hashed.startswith("sha256:"):
         return False
-    # default: bcrypt
     try:
         from passlib.hash import bcrypt
         return bcrypt.verify(plain, hashed)
@@ -500,8 +573,9 @@ class WalletDebitRequest(BaseModel):
     reason: Optional[str] = ""
 
 class WalletPayRequest(BaseModel):
-    amount: int
+    amount: int = 0
     ref: Optional[str] = ""
+    order_id: Optional[int] = None
 
 
 # ─── FastAPI app ─────────────────────────────────────────────────────
@@ -645,6 +719,8 @@ def _check_login_rate_limit(ip: str, bucket: str = "login") -> tuple:
     # F-03: شمارش DB-persisted — ری‌استارت پنل شمارنده‌های brute-force را
     # صفر نمی‌کند؛ در-memory و DB با هم (max) ارزیابی می‌شوند.
     db_n = _count_rate_limit_db(f"{bucket}:{ip}", now, window_sec=_LOGIN_FAIL_WINDOW)
+    if db_n is None:
+        return False, 30
     if db_n >= _LOGIN_FAIL_THRESHOLD:
         _login_blocks[_key] = now + _LOGIN_BLOCK_DURATION
         return False, _LOGIN_BLOCK_DURATION
@@ -686,6 +762,11 @@ def _sweep_expired_sessions() -> None:
         _login_failures.pop(ip, None)
     for ip in [ip for ip, until in _login_blocks.items() if now >= until]:
         _login_blocks.pop(ip, None)
+    try:
+        from cianet import panel_sessions as ps
+        ps.sweep(_sessions_db(), now, SESSION_TTL_SEC, USER_SESSION_TTL_SEC)
+    except Exception as e:
+        print(f"⛔ [session] sweep failed: {type(e).__name__}: {e}")
 
 
 _session_sweep_count = 0
@@ -724,11 +805,7 @@ async def auth_login(req: LoginRequest, request: Request, response: Response):
     _login_failures.pop(f"admin-login:{client_ip}", None)  # v2.23.6: bucket-keyed
     _login_blocks.pop(f"admin-login:{client_ip}", None)
     token = _create_session()
-    # v2.13.0 (DEBUG-2 CSRF): generate CSRF token, store in _sessions_with_csrf,
-    # set as separate non-HttpOnly cookie so JS can read and include in
-    # X-CSRF-Token header on state-changing requests (double-submit pattern).
-    csrf_token = secrets.token_urlsafe(32)
-    _sessions_with_csrf[token] = {"created_at": time.time(), "csrf": csrf_token}
+    csrf_token = _sessions_with_csrf[token]["csrf"]
     response.set_cookie(
         key="cianet_panel_session",
         value=token,
@@ -842,6 +919,38 @@ async def dashboard(request: Request, _: None = Depends(require_auth)):
 
 
 # ─── Users endpoints ─────────────────────────────────────────────────
+
+_SECRET_ROW_KEYS = {
+    "api_hash", "api_id", "bot_token", "session", "session_string",
+    "password", "proxy_pass", "proxy_secret", "cloud_password", "proxy",
+}
+
+
+def _public_row(row: dict) -> dict:
+    out = {}
+    for key, value in row.items():
+        lk = str(key).lower()
+        if (
+            lk in _SECRET_ROW_KEYS
+            or lk.endswith("_hash")
+            or "token" in lk
+            or "secret" in lk
+            or "password" in lk
+        ):
+            continue
+        out[key] = value
+    return out
+
+
+def _public_account(tag: str, acc: dict) -> dict:
+    clean = _public_row(acc if isinstance(acc, dict) else {})
+    clean["tag"] = tag
+    phone = str((acc or {}).get("phone") or "")
+    if phone:
+        clean["phone"] = phone[:6] + "…"
+    return clean
+
+
 @app.get("/api/users")
 async def users_list(
     request: Request,
@@ -889,7 +998,7 @@ async def users_list(
                     "SELECT role, reseller_max_users FROM admins WHERE user_id=?",
                     (r["user_id"],),
                 ).fetchone()
-                r_dict = dict(r)
+                r_dict = _public_row(dict(r))
                 r_dict["role"] = ar["role"] if ar else "USER"
                 r_dict["reseller_max_users"] = ar["reseller_max_users"] if ar else None
                 # sub info
@@ -923,7 +1032,7 @@ async def user_detail(user_id: int, request: Request, _: None = Depends(require_
             row = c.execute("SELECT * FROM users WHERE user_id=?", (user_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "User not found")
-            r = dict(row)
+            r = _public_row(dict(row))
             ar = c.execute(
                 "SELECT role, added_by, reseller_max_users, created_at FROM admins WHERE user_id=?",
                 (user_id,),
@@ -938,7 +1047,7 @@ async def user_detail(user_id: int, request: Request, _: None = Depends(require_
             # user's accounts
             cfg = m.load_config()
             r["accounts"] = [
-                {"tag": tag, **acc}
+                _public_account(tag, acc)
                 for tag, acc in cfg.items()
                 if isinstance(acc, dict) and acc.get("owner_user_id") == user_id
             ]
@@ -1986,16 +2095,10 @@ async def user_license_login(req: LicenseLoginRequest, request: Request, respons
         raise HTTPException(400, "کد لایسنس خالی است")
     with m._conn() as c:
         lic = c.execute("SELECT * FROM licenses WHERE code = ?", (code,)).fetchone()
-        if lic is None:
+        if lic is None or not dict(lic).get("is_active") or dict(lic).get("used_count", 0) < 1:
             _record_login_failure(client_ip, bucket="user-login")
-            raise HTTPException(404, "چنین لایسنسی وجود ندارد")
+            raise HTTPException(401, "لایسنس نامعتبر است")
         lic = dict(lic)
-        if not lic.get("is_active"):
-            _record_login_failure(client_ip, bucket="user-login")
-            raise HTTPException(403, "این لایسنس غیرفعال است")
-        if lic.get("used_count", 0) < 1:
-            _record_login_failure(client_ip, bucket="user-login")
-            raise HTTPException(403, "این لایسنس هنوز فعال نشده — اول در ربات /start بزن و فعالش کن")
         # user_id از طریق subscriptions پیدا می‌شود (آخرین اشتراکِ ساخته‌شده با این license_id)
         sub = c.execute(
             "SELECT user_id FROM subscriptions WHERE license_id = ? "
@@ -2004,18 +2107,13 @@ async def user_license_login(req: LicenseLoginRequest, request: Request, respons
         ).fetchone()
         if sub is None:
             _record_login_failure(client_ip, bucket="user-login")
-            raise HTTPException(403, "این لایسنس فعال شده ولی کاربرش پیدا نشد — با پشتیبانی تماس بگیر")
+            raise HTTPException(401, "لایسنس نامعتبر است")
         user_id = int(sub["user_id"])
     # v2.14.2 (BUG-12w): ورود موفق — failureهای این IP پاک شوند (مثل admin login)
     _login_failures.pop(f"user-login:{client_ip}", None)  # v2.23.6: bucket-keyed
     _login_blocks.pop(f"user-login:{client_ip}", None)
     token = _create_user_session(user_id)
-    # v2.14.2 (BUG-11w / §13.2): CSRF token برای session کاربر — الگوی
-    # double-submit مثل admin login: در session dict ذخیره می‌شود و
-    # به‌عنوان cookie غیر-HttpOnly ست می‌شود تا JS بتواند آن را در headerی
-    # X-CSRF-Token برای state-changing endpointها بفرستد.
-    user_csrf_token = secrets.token_urlsafe(32)
-    _user_sessions[token]["csrf"] = user_csrf_token
+    user_csrf_token = _user_sessions[token]["csrf"]
     response.set_cookie(
         key="cianet_user_session",
         value=token,
@@ -2124,30 +2222,32 @@ async def user_wallet_transactions(request: Request, limit: int = 50):
     }
 
 
+def _order_id_from_wallet_request(req: WalletPayRequest):
+    if req.order_id:
+        return int(req.order_id)
+    ref = (req.ref or "").strip()
+    if ref.lower().startswith("order:"):
+        ref = ref.split(":", 1)[1].strip()
+    if ref.isdigit():
+        return int(ref)
+    return None
+
+
 @app.post("/api/user/pay-from-wallet")
 async def user_pay_from_wallet(req: WalletPayRequest, request: Request,
                               _: None = Depends(require_user_csrf)):
-    """پرداخت از کیف پول — برای تکمیل سفارش.
+    """پرداخت فقط روی یک فاکتور pending و با مبلغ خود فاکتور.
 
-    این endpoint پول را از کیف پول کاربر کم می‌کند و در audit log ثبت
-    می‌کند، ولی سفارش را خودش تأیید نمی‌کند (owner باید بعد از webhook
-    سفارش را به‌صورت دستی تأیید کند). در نسخه‌ی بعدی می‌توان آن را به
-    یک webhook داخلی وصل کرد که سفارش را همزمان تأیید کند.
+    مبلغ دلخواه کلاینت دیگر از کیف پول کم نمی‌شود؛ وگرنه پول می‌رفت و
+    سفارش pending می‌ماند.
     """
-    uid = require_user_auth(request)
-    m = _main()
-    if req.amount <= 0:
-        raise HTTPException(400, "مبلغ باید مثبت باشد")
-    r = m.wallet_pay_from_balance(uid, req.amount, ref=req.ref or "")
-    if r.get("ok"):
-        return {"ok": True, "balance": r["balance"], "tx_id": r["tx_id"]}
-    err_map = {
-        "insufficient_balance": (400, f"موجودی کافی نیست — موجودی فعلی: {r.get('balance', 0)} Toman"),
-        "user_not_found": (404, "کاربر پیدا نشد"),
-        "invalid_amount": (400, "مبلغ نامعتبر"),
-    }
-    code, msg = err_map.get(r.get("error"), (500, "خطای ناشناخته"))
-    raise HTTPException(code, msg)
+    order_id = _order_id_from_wallet_request(req)
+    if not order_id:
+        raise HTTPException(
+            400,
+            "پرداخت آزاد بسته است. شناسه فاکتور را بفرستید یا از /api/user/orders/{id}/pay-wallet استفاده کنید.",
+        )
+    return await user_pay_order_with_wallet(order_id, request)
 
 
 # ─── Admin wallet endpoints (added to admin API) ─────────────────
@@ -2253,7 +2353,7 @@ async def user_reseller_dashboard(request: Request):
         except Exception:
             pass
     return {
-        "customers": customers,
+        "customers": [_public_row(c) if isinstance(c, dict) else c for c in customers],
         "stats": {
             "total_customers": len(customers),
             "active_subscriptions": n_active,
@@ -3130,8 +3230,99 @@ class AccountSettingsUpdate(BaseModel):
 class SendMessageRequest(BaseModel):
     text: str
 
+class _LocalLive:
+    def __init__(self, client):
+        self.client = client
+
+    async def get_me(self):
+        me = await self.client.get_me()
+        return {
+            "first_name": getattr(me, "first_name", None),
+            "last_name": getattr(me, "last_name", None),
+            "username": getattr(me, "username", None),
+            "phone": getattr(me, "phone", None),
+            "has_photo": bool(getattr(me, "photo", None)),
+        }
+
+    async def list_chats(self, limit: int):
+        from cianet.panel_ipc import classify_chat_entity
+        chats = []
+        async for dialog in self.client.iter_dialogs(limit=limit):
+            entity = dialog.entity
+            name = getattr(entity, "title", None) or getattr(entity, "first_name", None) or "?"
+            chats.append({
+                "id": dialog.id,
+                "name": name,
+                "username": getattr(entity, "username", None),
+                "type": classify_chat_entity(entity),
+                "last_message_date": dialog.date.isoformat() if dialog.date else None,
+                "unread": dialog.unread_count or 0,
+            })
+        return chats
+
+    async def list_messages(self, chat_id: int, limit: int):
+        entity = await self.client.get_entity(chat_id)
+        messages = []
+        async for msg in self.client.iter_messages(entity, limit=limit):
+            sender_name = "?"
+            if msg.sender:
+                sender_name = getattr(msg.sender, "first_name", None) or getattr(msg.sender, "title", None) or "?"
+            messages.append({
+                "id": msg.id,
+                "text": msg.text or "",
+                "date": msg.date.isoformat() if msg.date else None,
+                "sender_id": msg.sender_id,
+                "sender_name": sender_name,
+                "out": bool(msg.out),
+            })
+        messages.reverse()
+        return messages
+
+    async def send(self, chat_id: int, text: str):
+        entity = await self.client.get_entity(chat_id)
+        result = await self.client.send_message(entity, text)
+        return {"message_id": result.id, "date": result.date.isoformat() if result.date else None}
+
+
+class _IpcLive:
+    def __init__(self, uid: int, tag: str, data_dir: str):
+        self.uid = uid
+        self.tag = tag
+        self.data_dir = data_dir
+
+    async def _call(self, op: str, **kwargs):
+        from cianet.panel_ipc import call
+        def _run():
+            return call(self.data_dir, {"op": op, "uid": self.uid, "tag": self.tag, **kwargs})
+        try:
+            resp = await asyncio.to_thread(_run)
+        except OSError:
+            raise HTTPException(503, "ربات سلف در حال اجرا نیست")
+        if not resp.get("ok"):
+            err = resp.get("error")
+            if err == "not_connected":
+                raise HTTPException(503, "اکانت هنوز وصل نشده — صبر کن")
+            if err == "forbidden":
+                raise HTTPException(403, "این اکانت متعلق به شما نیست")
+            raise HTTPException(500, "خطا در ارتباط با سلف")
+        return resp
+
+    async def get_me(self):
+        return (await self._call("get_me"))["me"]
+
+    async def list_chats(self, limit: int):
+        return (await self._call("dialogs", limit=limit))["chats"]
+
+    async def list_messages(self, chat_id: int, limit: int):
+        return (await self._call("messages", chat_id=chat_id, limit=limit))["messages"]
+
+    async def send(self, chat_id: int, text: str):
+        resp = await self._call("send", chat_id=chat_id, text=text)
+        return {"message_id": resp.get("message_id"), "date": resp.get("date")}
+
+
 def _get_live_client(request: Request, tag: str = None):
-    """گرفتن Telethon client زنده برای tag فعال (یا tag داده‌شده)."""
+    """کلاینت زنده: همین پروسه اگر ربات اینجاست، وگرنه سوکت پروسهٔ ربات."""
     uid = require_user_auth(request)
     token = request.cookies.get("cianet_user_session")
     if not token or token not in _user_sessions:
@@ -3147,42 +3338,45 @@ def _get_live_client(request: Request, tag: str = None):
         raise HTTPException(404, "اکانت پیدا نشد")
     if not m.account_belongs_to(acc, active_tag, uid):
         raise HTTPException(403, "این اکانت متعلق به شما نیست")
+    from cianet import panel_ipc
     entry = getattr(m, "ACCOUNTS", {}).get(active_tag)
-    if entry is None:
-        raise HTTPException(503, "اکانت در حال حاضر متصل نیست — صبر کن یا /start بزن")
-    # v2.23.8 (AUDIT-47 51-a#1): الگوی درست entry.bot.client است (همان admin.py
-    # و core.py) — قبلاً getattr(entry,"client") روی RunningAccount وجود ندارد
-    # و به SelfBot-wrapper می‌افتاد که is_connected ندارد → هر ۵ اندپوینتِ
-    # live-session از v2.8.5 همیشه ۵۰۳ می‌داد.
-    bot = getattr(entry, "bot", None)
-    client = getattr(bot, "client", None) if bot is not None else None
-    # v2.23.8: is_connected متد است نه صفت — getattr بدونِ فراخوانی همیشه
-    # truthy بود و کلاینتِ قطع‌شده را «وصل» می‌داد؛ فراخوانی با fallback.
-    if client is None or not getattr(client, "is_connected", lambda: False)():
-        raise HTTPException(503, "اکانت هنوز وصل نشده — صبر کن")
-    return uid, active_tag, acc, client
+    if panel_ipc.serving() or entry is not None:
+        bot = getattr(entry, "bot", None) if entry is not None else None
+        client = getattr(bot, "client", None) if bot is not None else None
+        connected = False
+        try:
+            connected = bool(client and client.is_connected())
+        except Exception:
+            connected = False
+        if not connected:
+            raise HTTPException(503, "اکانت هنوز وصل نشده — صبر کن")
+        return uid, active_tag, acc, _LocalLive(client)
+    data_dir = str(getattr(m, "DATA_DIR", _PROJECT_DIR))
+    return uid, active_tag, acc, _IpcLive(uid, active_tag, data_dir)
 
 @app.get("/api/user/account/settings")
 async def user_get_account_settings(request: Request):
     """نمایش تنظیمات اکانت فعال در live session."""
-    uid, tag, acc, client = _get_live_client(request)
-    # اطلاعات از config.json + اطلاعات زنده از Telethon
+    uid, tag, acc, live = _get_live_client(request)
     info = {
         "tag": tag,
-        "phone": acc.get("phone"),
+        "phone": (str(acc.get("phone") or "")[:6] + "…") if acc.get("phone") else None,
         "proxy": ({k: v for k, v in (acc.get("proxy") or {}).items() if k not in ("password", "pass", "secret")} if isinstance(acc.get("proxy"), dict) else None),
         "disabled": bool(acc.get("disabled")),
         "tg_user_id": acc.get("tg_user_id"),
         "tg_username": acc.get("tg_username"),
     }
-    # اطلاعات زنده از Telethon
     try:
-        me = await client.get_me()
-        info["live_name"] = getattr(me, "first_name", None)
-        info["live_last_name"] = getattr(me, "last_name", None)
-        info["live_username"] = getattr(me, "username", None)
-        info["live_phone"] = getattr(me, "phone", None)
-        info["live_photo"] = bool(getattr(me, "photo", None))
+        me = await live.get_me()
+        info["live_name"] = me.get("first_name")
+        info["live_last_name"] = me.get("last_name")
+        info["live_username"] = me.get("username")
+        info["live_phone"] = me.get("phone")
+        info["live_photo"] = bool(me.get("has_photo"))
+    except HTTPException as e:
+        if e.status_code >= 500:
+            raise
+        info["live_error"] = e.detail
     except Exception as e:
         # v2.14.2 (BUG-23w / §20.5): استثنای Telethon (ممکن است شامل شماره‌ی
         # تلفن/entity باشد) به کلاینت نشت نکند — فقط لاگ سرور + پیام عمومی.
@@ -3194,7 +3388,7 @@ async def user_get_account_settings(request: Request):
 async def user_update_account_settings(req: AccountSettingsUpdate, request: Request,
                                        _: None = Depends(require_user_csrf)):
     """به‌روزرسانی تنظیمات اکانت فعال در live session."""
-    uid, tag, acc, client = _get_live_client(request)
+    uid, tag, acc, _live = _get_live_client(request)
     m = _main()
     cfg = m.load_config()
     if tag not in cfg:
@@ -3267,30 +3461,12 @@ async def user_update_account_settings(req: AccountSettingsUpdate, request: Requ
 @app.get("/api/user/chats")
 async def user_list_chats(request: Request, limit: int = 50):
     """لیست چت‌های اخیر اکانت فعال."""
-    uid, tag, acc, client = _get_live_client(request)
-    # PATCH (v2.14.2 BUG-28w): clamp limit [1, 200]
+    uid, tag, acc, live = _get_live_client(request)
     limit = max(1, min(int(limit), 200))
-    chats = []
     try:
-        async for dialog in client.iter_dialogs(limit=limit):
-            entity = dialog.entity
-            chat_type = "private"
-            if hasattr(entity, "megagroup") and entity.megagroup:
-                chat_type = "channel"
-            elif hasattr(entity, "broadcast") and entity.broadcast:
-                chat_type = "channel"
-            elif hasattr(entity, "is_group") and entity.is_group:
-                chat_type = "group"
-            name = getattr(entity, "title", None) or getattr(entity, "first_name", "?")
-            username = getattr(entity, "username", None)
-            chats.append({
-                "id": dialog.id,
-                "name": name,
-                "username": username,
-                "type": chat_type,
-                "last_message_date": dialog.date.isoformat() if dialog.date else None,
-                "unread": dialog.unread_count or 0,
-            })
+        chats = await live.list_chats(limit)
+    except HTTPException:
+        raise
     except Exception as e:
         # v2.13.0 (DEBUG-2 EXC-LEAK): don't leak exception details to client.
         print(f"❌ [endpoint] Get chats error: {type(e).__name__}: {e}")
@@ -3300,43 +3476,31 @@ async def user_list_chats(request: Request, limit: int = 50):
 @app.get("/api/user/chats/{chat_id}/messages")
 async def user_get_messages(chat_id: int, request: Request, limit: int = 50):
     """پیام‌های یک چت."""
-    uid, tag, acc, client = _get_live_client(request)
-    # PATCH (v2.14.2 BUG-28w): clamp limit [1, 200]
+    uid, tag, acc, live = _get_live_client(request)
     limit = max(1, min(int(limit), 200))
-    messages = []
     try:
-        entity = await client.get_entity(chat_id)
-        async for msg in client.iter_messages(entity, limit=limit):
-            sender_name = "?"
-            if msg.sender:
-                sender_name = getattr(msg.sender, "first_name", None) or getattr(msg.sender, "title", None) or "?"
-            messages.append({
-                "id": msg.id,
-                "text": msg.text or "",
-                "date": msg.date.isoformat() if msg.date else None,
-                "sender_id": msg.sender_id,
-                "sender_name": sender_name,
-                "out": bool(msg.out),
-            })
+        messages = await live.list_messages(chat_id, limit)
+    except HTTPException:
+        raise
     except Exception as e:
-        # v2.13.0 (DEBUG-2 EXC-LEAK): don't leak exception details to client.
         print(f"❌ [endpoint] Get messages error: {type(e).__name__}: {e}")
         raise HTTPException(500, "خطا در دریافت پیام‌ها — با پشتیبانی تماس بگیرید.")
-    # برعکس کن — قدیمی‌ها اول
-    messages.reverse()
     return {"chat_id": chat_id, "messages": messages}
 
 @app.post("/api/user/chats/{chat_id}/send")
 async def user_send_message(chat_id: int, req: SendMessageRequest, request: Request,
                             _: None = Depends(require_user_csrf)):
     """ارسال پیام به یک چت."""
-    uid, tag, acc, client = _get_live_client(request)
+    uid, tag, acc, live = _get_live_client(request)
     if not req.text or not req.text.strip():
         raise HTTPException(400, "متن پیام خالی است")
+    if len(req.text) > 4096:
+        raise HTTPException(400, "متن پیام بلندتر از حد مجاز است")
     try:
-        entity = await client.get_entity(chat_id)
-        result = await client.send_message(entity, req.text)
-        return {"ok": True, "message_id": result.id, "date": result.date.isoformat() if result.date else None}
+        result = await live.send(chat_id, req.text)
+        return {"ok": True, "message_id": result["message_id"], "date": result["date"]}
+    except HTTPException:
+        raise
     except Exception as e:
         # v2.13.0 (DEBUG-2 EXC-LEAK): don't leak exception details to client.
         print(f"❌ [endpoint] Send message error: {type(e).__name__}: {e}")
@@ -3351,6 +3515,21 @@ async def user_send_message(chat_id: int, req: SendMessageRequest, request: Requ
 class LiveSessionRequest(BaseModel):
     tag: str  # selfbot tag (e.g. "8102")
 
+def _remote_account_states(uid: int) -> dict:
+    try:
+        from cianet import panel_ipc
+        if panel_ipc.serving():
+            return {}
+        m = _main()
+        data_dir = str(getattr(m, "DATA_DIR", _PROJECT_DIR))
+        resp = panel_ipc.call(data_dir, {"op": "states", "uid": uid}, timeout=3)
+        if resp.get("ok"):
+            return resp.get("states") or {}
+    except Exception:
+        return {}
+    return {}
+
+
 @app.get("/api/user/accounts")
 async def user_list_accounts(request: Request):
     """لیست اکانت‌های self کاربر (همون لیستی که در پنل ادمین تلگرام می‌بینه)."""
@@ -3363,8 +3542,8 @@ async def user_list_accounts(request: Request):
         if not isinstance(acc, dict):
             continue
         state, note = "unknown", ""
-        # وضعیت اکانت از ACCOUNTS runtime
         entry = getattr(m, "ACCOUNTS", {}).get(tag)
+        remote_state = _remote_account_states(uid).get(tag)
         if entry is not None:
             try:
                 me = getattr(entry.bot, "my_id", None)
@@ -3380,6 +3559,12 @@ async def user_list_accounts(request: Request):
             if acc.get("disabled"):
                 state = "stopped"
                 note = "متوقف"
+            elif remote_state and remote_state.get("state") == "ready":
+                state = "ready"
+                note = f"متصل — {remote_state.get('my_id') or ''}".strip()
+            elif remote_state and remote_state.get("state") == "starting":
+                state = "starting"
+                note = "در حال راه‌اندازی..."
             else:
                 state = "pending"
                 note = "در انتظار"
@@ -3412,6 +3597,7 @@ async def user_start_live_session(req: LiveSessionRequest, request: Request,
         raise HTTPException(401, "Session نامعتبر")
     _user_sessions[token]["active_tag"] = req.tag
     _user_sessions[token]["live_started_at"] = time.time()
+    _persist_user_session(token)
     return {"ok": True, "tag": req.tag}
 
 @app.get("/api/user/live-session")
@@ -3448,6 +3634,7 @@ async def user_stop_live_session(request: Request, _: None = Depends(require_use
     if token and token in _user_sessions:
         _user_sessions[token].pop("active_tag", None)
         _user_sessions[token].pop("live_started_at", None)
+        _persist_user_session(token)
     return {"ok": True}
 
 # ─── Static frontend (web_static/) ──────────────────────────────────
