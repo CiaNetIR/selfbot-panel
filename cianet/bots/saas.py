@@ -275,6 +275,7 @@ from cianet.core import (
 )
 
 # کلاس‌های هم‌خانواده / توابعِ جابه‌جا‌شده
+from cianet.cb_gate import UserCallbackGate
 from cianet.bots.ui import NavStack, UI
 from cianet.bots.admin import AdminBot
 # v2.17.0: اسکلتِ بخش «ریپورتر» — نقطه‌ی اتصالِ آینده (فعلاً غیرفعال)
@@ -340,6 +341,9 @@ class SaaSBot:
         # برعکس طی می‌کند، نه اینکه به منوی نقش پرت شود.
         self.nav = NavStack()
         self.admin_panel.nav = self.nav
+        self._user_cb_gate = UserCallbackGate()
+        self._cb_inflight: set = set()
+        self._cb_ticket: dict = {}
         # کشِ گیت عضویت کانال: {user_id: (timestamp, is_member)} با TTL ۶۰ ثانیه —
         # تا «همیشگی‌بودن» گیت (بستن فوری بعد از لفت‌دادن کانال) یک تماس
         # شبکه به‌ازای هر کلیک/پیام تحمیل نکند؛ بررسی صریحِ دکمه‌ی
@@ -9713,10 +9717,53 @@ class SaaSBot:
             مستقیم اجرا می‌شوند. پشته‌ی ناوبری هیچ دسترسی‌ای اعطا نمی‌کند؛
             فقط یادش می‌ماند کاربر کجا بوده.
             """
-            # v2.23.9 (AUDIT-47 51-d#9): decode داخل try — کالبکِ جعلی با
-            # بایت‌های غیر-UTF8 (کلاینتِ بدخواه هر بایتی می‌تواند بفرستد)
-            # قبلاً UnicodeDecodeError می‌داد که قبل از دیسپچر بود و کاربر
-            # answer نمی‌گرفت (الگوی admin/helper در همین راند).
+            # کلیکِ دیررس نباید صفحه‌ی بازگشت را بازنویسی کند.
+            # شمارهٔ کلیک قبل از قفل عوض می‌شود تا «بازگشت» وسطِ انتظارِ
+            # صفحه‌ی کند، نقاشیِ آن صفحه را باطل کند. بازگشتِ تو در تو
+            # همان event است و دوباره وارد این قفل نمی‌شود.
+            if id(event) not in self._cb_inflight:
+                try:
+                    _lock_uid = event.sender_id
+                except Exception:
+                    _lock_uid = None
+                if _lock_uid is not None:
+                    self._cb_ticket[_lock_uid] = self._cb_ticket.get(_lock_uid, 0) + 1
+                    _ticket = self._cb_ticket[_lock_uid]
+                    async with self._user_cb_gate.hold(_lock_uid):
+                        if self._cb_ticket.get(_lock_uid) != _ticket:
+                            try:
+                                await event.answer()
+                            except Exception:
+                                pass
+                            return
+                        self._cb_inflight.add(id(event))
+                        _orig_edit = event.edit
+                        _orig_respond = event.respond
+
+                        async def _edit_if_current(*args, **kwargs):
+                            if self._cb_ticket.get(_lock_uid) != _ticket:
+                                return None
+                            return await _orig_edit(*args, **kwargs)
+
+                        async def _respond_if_current(*args, **kwargs):
+                            if self._cb_ticket.get(_lock_uid) != _ticket:
+                                return None
+                            return await _orig_respond(*args, **kwargs)
+
+                        try:
+                            event.edit = _edit_if_current
+                            event.respond = _respond_if_current
+                        except Exception:
+                            pass
+                        try:
+                            return await callback_h(event, _route, _depth)
+                        finally:
+                            self._cb_inflight.discard(id(event))
+                            try:
+                                event.edit = _orig_edit
+                                event.respond = _orig_respond
+                            except Exception:
+                                pass
             try:
                 data = _route if _route is not None else event.data.decode()
             except Exception:
