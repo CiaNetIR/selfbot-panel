@@ -206,7 +206,7 @@ def _persist_admin_session(token: str) -> None:
     try:
         from cianet import panel_sessions as ps
         s = _sessions_with_csrf[token]
-        ps.put(_sessions_db(), token, "admin", s["csrf"], s["created_at"])
+        ps.put(_sessions_db(), token, "admin", s["csrf"], s["created_at"], role=s.get("role") or "OWNER")
     except Exception as e:
         print(f"⛔ [session] persist admin failed: {type(e).__name__}: {e}")
 
@@ -263,7 +263,7 @@ def _load_admin_session(token: str):
     if ps.expired(row, time.time(), SESSION_TTL_SEC, USER_SESSION_TTL_SEC):
         _drop_admin_session(token)
         return None
-    loaded = {"created_at": float(row["created_at"]), "csrf": row["csrf"]}
+    loaded = {"created_at": float(row["created_at"]), "csrf": row["csrf"], "role": row.get("role") or "OWNER"}
     _sessions[token] = loaded["created_at"]
     _sessions_with_csrf[token] = loaded
     return loaded
@@ -299,11 +299,11 @@ def _load_user_session(token: str):
     return loaded
 
 
-def _create_session() -> str:
+def _create_session(role: str = "OWNER") -> str:
     token = secrets.token_urlsafe(32)
     now = time.time()
     _sessions[token] = now
-    _sessions_with_csrf[token] = {"created_at": now, "csrf": secrets.token_urlsafe(32)}
+    _sessions_with_csrf[token] = {"created_at": now, "csrf": secrets.token_urlsafe(32), "role": role}
     _persist_admin_session(token)
     return token
 
@@ -424,6 +424,11 @@ def require_user_csrf(request: Request, x_csrf_token: Optional[str] = _Header(No
             status_code=status.HTTP_403_FORBIDDEN,
             detail="CSRF token invalid — refresh the page",
         )
+    if not hmac.compare_digest(str(csrf_cookie), str(x_csrf_token)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="CSRF token invalid — refresh the page",
+        )
     return True
 
 
@@ -467,6 +472,23 @@ def require_csrf(request: Request, x_csrf_token: Optional[str] = _Header(None)):
             status_code=status.HTTP_403_FORBIDDEN,
             detail="CSRF token invalid — refresh the page",
         )
+    if not hmac.compare_digest(str(csrf_cookie), str(x_csrf_token)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="CSRF token invalid — refresh the page",
+        )
+    return True
+
+
+def _admin_session_role(request: Request) -> str:
+    token = request.cookies.get("cianet_panel_session")
+    sess = _load_admin_session(token) if token else None
+    return str((sess or {}).get("role") or "OWNER")
+
+
+def require_owner(request: Request, _: None = Depends(require_csrf)):
+    if _admin_session_role(request) != "OWNER":
+        raise HTTPException(status_code=403, detail="OWNER role required")
     return True
 
 
@@ -597,7 +619,6 @@ app.add_middleware(
     # Tunnel public origins (localhost.run / Cloudflare quick tunnel).
     # Same-origin requests need no CORS; this only covers cross-origin
     # calls from the tunnel hostname itself. Never "*" with credentials.
-    allow_origin_regex=r"https://[a-z0-9-]+\.(app\.lhr\.life|trycloudflare\.com)",
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
@@ -795,16 +816,22 @@ async def auth_login(req: LoginRequest, request: Request, response: Response):
         raise HTTPException(429, f"Too many failed attempts. Try again in {retry_after//60} min.")
     # PATCH (v2.1.5): case-insensitive و trim — قبلاً «Admin» و «admin»
     # متفاوت محسوب می‌شدند و کاربر گیج می‌شد.
-    if (req.username or "").strip().lower() != PANEL_ADMIN_USER.strip().lower():
-        _record_login_failure(client_ip, bucket="admin-login")
-        raise HTTPException(401, "Invalid credentials")
-    if not _verify_password(req.password, PANEL_ADMIN_PASS_HASH):
+    username = (req.username or "").strip().lower()
+    role = None
+    if username == PANEL_ADMIN_USER.strip().lower() and _verify_password(req.password, PANEL_ADMIN_PASS_HASH):
+        role = "OWNER"
+    else:
+        staff_user = os.environ.get("PANEL_STAFF_USER", "").strip()
+        staff_hash = os.environ.get("PANEL_STAFF_PASS_HASH", "").strip()
+        if staff_user and staff_hash and username == staff_user.lower() and _verify_password(req.password, staff_hash):
+            role = "ADMIN"
+    if not role:
         _record_login_failure(client_ip, bucket="admin-login")
         raise HTTPException(401, "Invalid credentials")
     # Clear failures on successful login
     _login_failures.pop(f"admin-login:{client_ip}", None)  # v2.23.6: bucket-keyed
     _login_blocks.pop(f"admin-login:{client_ip}", None)
-    token = _create_session()
+    token = _create_session(role=role)
     csrf_token = _sessions_with_csrf[token]["csrf"]
     response.set_cookie(
         key="cianet_panel_session",
@@ -824,7 +851,7 @@ async def auth_login(req: LoginRequest, request: Request, response: Response):
         max_age=SESSION_TTL_SEC,
         secure=_cookie_secure(request),
     )
-    return {"ok": True, "user": {"username": req.username, "role": "OWNER"}}
+    return {"ok": True, "user": {"username": req.username, "role": role}}
 
 
 @app.post("/api/auth/logout")
@@ -1213,7 +1240,7 @@ async def accounts_list(
         is_running = entry is not None
         items.append({
             "tag": tag,
-            "phone": acc.get("phone"),
+            "phone": ((str(acc.get("phone") or "")[:6] + "…") if acc.get("phone") else None),
             "type": acc.get("type", "user"),
             "owner_user_id": acc.get("owner_user_id"),
             "disabled": bool(acc.get("disabled")),
@@ -1238,9 +1265,10 @@ async def account_detail(tag: str, request: Request, _: None = Depends(require_a
         raise HTTPException(404, "Account not found")
     acc = cfg[tag]
     entry = m.ACCOUNTS.get(tag)
+    public = _public_account(tag, acc)
     return {
         "tag": tag,
-        "acc": acc,
+        "acc": public,
         "running": entry is not None,
         "runtime_status": m.BOT_STATUS.get(tag, "stopped") if entry else "stopped",
         "ban_count": getattr(entry.bot, "ban_count", 0) if entry and hasattr(entry, "bot") else 0,
@@ -1324,6 +1352,14 @@ async def account_login_guard(tag: str, request: Request, _: None = Depends(requ
     enabled = bool(body.get("enabled", False))
     cfg[tag]["login_code_guard"] = enabled
     m.save_config(cfg)
+    try:
+        m.set_state(tag, "login_code_guard", enabled)
+    except Exception as _st_e:
+        print(f"⚠️ [login_guard] state persist failed: {_st_e}")
+    entry = m.ACCOUNTS.get(tag)
+    bot = getattr(entry, "bot", None) if entry is not None else None
+    if bot is not None:
+        bot.login_code_guard = enabled
     # Log to audit
     try:
         with m._conn() as c:
@@ -1340,21 +1376,29 @@ async def account_login_guard(tag: str, request: Request, _: None = Depends(requ
 
 
 @app.delete("/api/accounts/{tag}")
-async def account_delete(tag: str, request: Request, _: None = Depends(require_csrf)):
+async def account_delete(tag: str, request: Request, _: None = Depends(require_owner)):
     m = _main()
     cfg = m.load_config()
     if tag not in cfg:
         raise HTTPException(404, "Account not found")
-    # stop runtime first
+    stopped = False
     try:
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            await loop.run_in_executor(
-                None,
-                lambda: asyncio.run(m.ensure_stopped(tag, "web_panel.delete"))
+        if tag in getattr(m, "ACCOUNTS", {}):
+            stopped = bool(await m.ensure_stopped(tag, "web_panel.delete"))
+        else:
+            from cianet import panel_ipc
+            owner_uid = int(getattr(m, "ADMIN_ID", 0) or 0)
+            resp = await asyncio.to_thread(
+                panel_ipc.call,
+                str(m.DATA_DIR),
+                {"op": "admin_stop", "uid": owner_uid, "tag": tag},
             )
-    except Exception:
-        pass
+            stopped = bool(resp.get("ok") and resp.get("stopped"))
+    except Exception as e:
+        print(f"❌ [account_delete] stop failed: {type(e).__name__}: {e}")
+        raise HTTPException(503, "توقف اکانت ممکن نشد")
+    if not stopped:
+        raise HTTPException(503, "توقف کامل اکانت ممکن نشد")
     cfg.pop(tag, None)
     m.save_config(cfg)
     # remove session files
@@ -1471,6 +1515,8 @@ async def finance_approve(pay_id: int, request: Request, _: None = Depends(requi
         res = _core().approve_card_payment_atomic(pay_id, m.ADMIN_ID)
         if res["user_id"] is None:
             raise HTTPException(404, "Payment not found")
+        if res.get("applied"):
+            await _post_pay_runtime(m, int(res["user_id"]), bool(res.get("dedicated")))
         return {"ok": True, "applied": bool(res["applied"])}
     except HTTPException:
         raise
@@ -1762,7 +1808,7 @@ async def version_info(request: Request, _: None = Depends(require_auth)):
 
 
 @app.post("/api/version/apply-update")
-async def version_apply(request: Request, _: None = Depends(require_csrf)):
+async def version_apply(request: Request, _: None = Depends(require_owner)):
     # این endpoint از cianet_updater.apply_update استفاده می‌کنه
     # و در thread executor اجرا می‌شه تا event loop block نشه
     try:
@@ -1812,7 +1858,7 @@ def _detect_restart_service() -> str:
 
 
 @app.post("/api/version/rollback")
-async def version_rollback(request: Request, body: dict, _: None = Depends(require_csrf)):
+async def version_rollback(request: Request, body: dict, _: None = Depends(require_owner)):
     """Body: {"filename": "main.py.pre-rollback.1727..."}"""
     filename = body.get("filename")
     if not filename:
@@ -2036,7 +2082,7 @@ async def tools_api_creds_add(cred: ApiCredAdd, request: Request, _: None = Depe
 
 
 @app.post("/api/tools/api-creds/rotate")
-async def tools_api_creds_rotate(request: Request, _: None = Depends(require_csrf)):
+async def tools_api_creds_rotate(request: Request, _: None = Depends(require_owner)):
     """Rotate api_id/api_hash on ALL accounts to the next one in the pool."""
     creds_file = _PROJECT_DIR / "data" / "api_creds.json"
     if not creds_file.exists():
@@ -2109,6 +2155,9 @@ async def user_license_login(req: LicenseLoginRequest, request: Request, respons
             _record_login_failure(client_ip, bucket="user-login")
             raise HTTPException(401, "لایسنس نامعتبر است")
         user_id = int(sub["user_id"])
+    if not m.subscription_allows_web_login(user_id):
+        _record_login_failure(client_ip, bucket="user-login")
+        raise HTTPException(401, "اشتراک فعال برای ورود به پنل لازم است")
     # v2.14.2 (BUG-12w): ورود موفق — failureهای این IP پاک شوند (مثل admin login)
     _login_failures.pop(f"user-login:{client_ip}", None)  # v2.23.6: bucket-keyed
     _login_blocks.pop(f"user-login:{client_ip}", None)
@@ -2307,17 +2356,7 @@ async def user_pay_order_with_wallet(order_id: int, request: Request,
     # (_pay_order_from_wallet): پلنِ «ربات اختصاصی» اشتراک نمی‌سازد و
     # درخواستِ در انتظار فعال می‌شود؛ در غیر این صورت سلف‌بات‌هایِ
     # کاربر (که شاید موقعِ انقضا متوقف شده‌اند) از سر گرفته می‌شوند.
-    bot_ref = getattr(m, "_SAAS_BOT_REF", None)
-    if bot_ref is not None:
-        try:
-            if pay_result.get("plan") == m.DEDICATED_BOT_PLAN:
-                # دیک سینتتیک: payment_id نال‌پذیر است (COALESCE) — این
-                # پرداختِ کیف‌پولی ردیفِ payments ندارد.
-                await bot_ref._activate_dedicated_bot({"id": None, "user_id": uid})
-            else:
-                await bot_ref._resume_user_selfbots(uid)
-        except Exception as _pe:
-            print(f"⚠️ [pay-wallet] post-pay action failed: {_pe}")
+    await _post_pay_runtime(m, uid, pay_result.get("plan") == m.DEDICATED_BOT_PLAN)
     return {"ok": True, "balance": pay_result["balance"],
             "subscription_days": pay_result.get("days"),
             "plan": pay_result.get("plan")}
@@ -2404,7 +2443,7 @@ async def admin_credit_user_wallet(user_id: int, req: WalletCreditRequest,
     # actor_id را از session می‌گیریم — ولی نقش را از DB می‌خوانیم.
     # session ادمین همیشه OWNER است در حال حاضر (single-admin panel).
     # در آینده‌ی multi-admin، باید actor_id واقعی از session استخراج شود.
-    actor_id = m.OWNER_ID  # single-admin فرض می‌شود
+    actor_id = int(os.environ.get("PANEL_ADMIN_TELEGRAM_ID") or m.OWNER_ID or 0)
     r = m.wallet_credit(user_id, req.amount, actor_id, reason=req.reason or "")
     if r.get("ok"):
         return {"ok": True, "balance": r["balance"], "tx_id": r["tx_id"]}
@@ -2422,7 +2461,7 @@ async def admin_debit_user_wallet(user_id: int, req: WalletDebitRequest,
                                   request: Request, _: None = Depends(require_csrf)):
     """کسر از کیف پول کاربر — فقط OWNER/ADMIN."""
     m = _main()
-    actor_id = m.OWNER_ID
+    actor_id = int(os.environ.get("PANEL_ADMIN_TELEGRAM_ID") or m.OWNER_ID or 0)
     r = m.wallet_debit(user_id, req.amount, actor_id, reason=req.reason or "")
     if r.get("ok"):
         return {"ok": True, "balance": r["balance"], "tx_id": r["tx_id"]}
@@ -2875,95 +2914,66 @@ async def zarinpal_callback(request: Request, Authority: str = "", Status: str =
         # v2.12.9 (QA-USER): صفحه‌ی فارسی HTML به‌جای JSON خام
         return _payment_failed_html("پرداخت لغو شد یا ناموفق بود.")
     # پیدا کردن سفارش با authority
-    with m._conn() as c:
-        row = c.execute("SELECT * FROM orders WHERE txid = ?", (Authority,)).fetchone()
+    order_found = m.find_order_by_gateway_ref(Authority)
+    row = order_found
     if not row:
         return _payment_failed_html("سفارش پیدا نشد. لطفاً با پشتیبانی تماس بگیرید.")
     order = dict(row)
     amount = int(order["amount_toman"])
     verify_result = await asyncio.to_thread(m.verify_zarinpal_payment, Authority, amount)
-    # v2.23.9 (AUDIT-47 51-b#3): verify هم sync است — to_thread مثل create.
     if verify_result.get("ok"):
-        # v2.10.0: idempotent — WHERE status='pending' برای جلوگیری از double-callback
-        with m._conn_immediate() as c:
-            cur = c.execute(
-                "UPDATE orders SET status = 'paid', pay_method = 'zarinpal', paid_at = ? "
-                "WHERE id = ? AND status = 'pending'",
-                (m._now(), order["id"]),
-            )
-            if cur.rowcount == 0:
-                # v2.23.2 (AUDIT-45/② — MED): پولِ کاربر در درگاه قبض
-                # (verify موفق) شده ولی فاکتور دیگر pending نیست — قبلاً
-                # فقط صفحهٔ «قبلاً پرداخت شده» می‌داد و پول هیچ‌جا واریز
-                # نمی‌شد (capture-but-never-credited). حالا مبلغ اتمیک به
-                # کیف پول کاربر واریز می‌شود (idempotent روی authority)
-                # تا برای تمدید/خرید بعدی قابل مصرف باشد.
-                _cred = m.credit_gateway_capture(
-                    int(order["user_id"]), amount, "zarinpal",
-                    tx_ref=str(Authority or ""),
-                )
-                if _cred.get("ok"):
-                    try:
-                        await m._notify_user_async(int(order["user_id"]),
-                            f"💳 این فاکتور قبلاً پرداخت شده بود، ولی پرداخت دوم شما از درگاه دریافت شد.\n\n"
-                            f"💰 {m.fa_digits(amount)} تومان به کیف پول شما واریز شد "
-                            f"(کد پیگیری: {verify_result.get('ref_id', '-')}).\n"
-                            f"موجودی برای تمدید/خرید بعدی قابل استفاده است.")
-                    except Exception as _e:
-                        print(f"⚠️ [zarinpal_callback] overpay notify failed: {_e}", flush=True)
-                    return _payment_overpay_credited_html(
-                        amount, str(verify_result.get("ref_id", "-")))
-                return _payment_already_processed_html()
-        plan_name = order["plan"]
-        pricing = m.get_pricing(plan_name)
-        days = int(pricing["duration_days"] or 30) if pricing else 30
-        if plan_name == getattr(m, "DEDICATED_BOT_PLAN", "ربات اختصاصی"):
-            m.log_action(order["user_id"], "dedicated_bot_paid_gateway", f"order={order['id']}")
-        else:
-            # v2.23.9 (AUDIT-47 51-a#6): تحویلِ جبران‌پذیر — فاکتور بالای این
-            # نقطه paid/کامیت شده؛ اگر create_subscription شکست بخورد قبلاً
-            # کاربر بعد از کسرِ پول ۵۰۰ می‌دید و فاکتورِ paid بدونِ اشتراک
-            # می‌ماند. حالا مبلغ با همان tx_ref درگاه به کیف پول واریز می‌شود
-            # (credit_gateway_capture روی ref اتمیک است؛ re-callback هم‌زمان
-            # با این مسیر دوباره واریز نمی‌کند — همان ref).
-            try:
-                m.create_subscription(order["user_id"], plan_name, days)
-            except Exception as _se:
-                print(f"⚠️ [zarinpal_callback] create_subscription failed: {_se}", flush=True)
-                _cred = m.credit_gateway_capture(
-                    int(order["user_id"]), amount, "zarinpal",
-                    tx_ref=str(Authority or ""),
-                )
-                try:
-                    await m._notify_user_async(int(order["user_id"]),
-                        "✅ پرداخت شما دریافت شد ولی فعال‌سازیِ خودکارِ اشتراک موقتاً ناموفق بود.\n\n"
-                        f"💰 {m.fa_digits(amount)} تومان به کیف پول شما واریز شد "
-                        f"(کد پیگیری: {verify_result.get('ref_id', '-')}) — می‌توانید همین "
-                        "مبلغ را برای فعال‌سازی/تمدید از کیف پول خرج کنید. از دردسر "
-                        "واقع‌آمده پوزش می‌خواهیم.")
-                except Exception as _ne:
-                    print(f"⚠️ [zarinpal_callback] subfail notify failed: {_ne}", flush=True)
-                return _payment_success_html(verify_result.get("ref_id", "-"))
-        # v2.17.0: اگر فاکتورِ دسته‌جمعی بود، لایسنس‌های اعضا را بساز/بفرست
-        try:
-            m.maybe_fulfill_group_order(order_id=order["id"])
-        except Exception as _ge:
-            print(f"⚠️ [zarinpal_callback] group fulfill failed: {_ge}")
-        # v2.12.9 (QA-USER): تاییدِ تلگرامیِ فارسی به کاربر
-        try:
-            plan_label = pricing.get("label") if pricing else plan_name
-            await m._notify_user_async(int(order["user_id"]),
-                f"✅ پرداخت شما با موفقیت ثبت شد!\n\n"
-                f"🧾 پلن: {plan_label or plan_name}\n"
-                f"📅 مدت: {days} روز\n"
-                f"💳 روش: Zarinpal\n"
-                f"🔢 کد پیگیری: {verify_result.get('ref_id', '-')}\n\n"
-                f"اشتراک شما فعال شد. لطفاً در ربات دوباره /start بزنید.")
-        except Exception as _e:
-            print(f"⚠️ [zarinpal_callback] notify user failed: {_e}", flush=True)
-        return _payment_success_html(verify_result.get("ref_id", "-"))
-    # v2.14.2 (BUG-23w): متن استثنای verify به صفحه‌ی HTML کاربر نچکه
+        fulfilled = m.fulfill_gateway_payment(str(Authority or ""), "zarinpal", amount, order_id=order["id"])
+        return await _gateway_fulfill_response(m, fulfilled, verify_result, amount, "Zarinpal")
     return _payment_failed_html(_safe_gateway_error(verify_result.get("error", "verify_failed"), "zarinpal_callback"))
+
+
+async def _post_pay_runtime(m, uid: int, dedicated: bool) -> None:
+    bot_ref = getattr(m, "_SAAS_BOT_REF", None)
+    if bot_ref is not None:
+        try:
+            if dedicated:
+                await bot_ref._activate_dedicated_bot({"id": None, "user_id": uid})
+            else:
+                await bot_ref._resume_user_selfbots(uid)
+        except Exception as exc:
+            print(f"⚠️ [post_pay] in-process action failed: {exc}")
+        return
+    try:
+        from cianet import panel_ipc
+        await asyncio.to_thread(
+            panel_ipc.call,
+            str(m.DATA_DIR),
+            {"op": "post_pay", "uid": int(uid), "dedicated": bool(dedicated)},
+        )
+    except Exception as exc:
+        print(f"⚠️ [post_pay] IPC action failed: {exc}")
+
+
+async def _gateway_fulfill_response(m, fulfilled, verify_result, amount, method_label):
+    status = fulfilled.get("status")
+    if status == "already_processed":
+        return _payment_already_processed_html()
+    if status in ("overpay_credited", "overpay_already_credited"):
+        if status == "overpay_credited":
+            try:
+                await m._notify_user_async(int(fulfilled["user_id"]),
+                    f"💳 پرداخت دوم درگاه دریافت شد و {m.fa_digits(amount)} تومان به کیف پول واریز شد.")
+            except Exception:
+                pass
+            return _payment_overpay_credited_html(amount, str(verify_result.get("ref_id", "-")))
+        return _payment_already_processed_html()
+    if status != "paid":
+        return _payment_failed_html("ثبت پرداخت ناموفق بود.")
+    await _post_pay_runtime(m, int(fulfilled["user_id"]), bool(fulfilled.get("dedicated")))
+    try:
+        await m._notify_user_async(int(fulfilled["user_id"]),
+            f"✅ پرداخت شما با موفقیت ثبت شد!\n\n"
+            f"🧾 پلن: {fulfilled.get('plan')}\n"
+            f"💳 روش: {method_label}\n"
+            f"🔢 کد پیگیری: {verify_result.get('ref_id', '-')}")
+    except Exception as _e:
+        print(f"⚠️ [gateway] notify user failed: {_e}", flush=True)
+    return _payment_success_html(verify_result.get("ref_id", "-"))
 
 @app.post("/api/user/auto-renew")
 async def toggle_auto_renew(request: Request, _: None = Depends(require_user_csrf)):
@@ -3037,7 +3047,7 @@ async def create_sched_msg(request: Request, _: None = Depends(require_user_csrf
         raise HTTPException(404, "اکانت پیدا نشد")
     # v2.14.2 (P2-1 flag / §20.1): OWNER طبق قوانین هرگز بلاک نمی‌شود —
     # درست مثل چکِ داخل main.create_scheduled_message/create_auto_reply.
-    if not (m.account_belongs_to(acc, req["tag"], uid) or m.is_owner_bypass(uid)):
+    if not m.account_belongs_to(acc, req["tag"], uid):
         raise HTTPException(403, "این اکانت متعلق به شما نیست")
     result = m.create_scheduled_message(uid, req["tag"], req["chat_id"],
                                           req["text"], req["scheduled_at"])
@@ -3078,7 +3088,7 @@ async def create_auto_reply_api(request: Request, _: None = Depends(require_user
         raise HTTPException(404, "اکانت پیدا نشد")
     # v2.14.2 (P2-1 flag / §20.1): OWNER طبق قوانین هرگز بلاک نمی‌شود —
     # درست مثل چکِ داخل main.create_scheduled_message/create_auto_reply.
-    if not (m.account_belongs_to(acc, req["tag"], uid) or m.is_owner_bypass(uid)):
+    if not m.account_belongs_to(acc, req["tag"], uid):
         raise HTTPException(403, "این اکانت متعلق به شما نیست")
     return m.create_auto_reply(uid, req["tag"], req["keyword"], req["reply"])
 
@@ -3134,86 +3144,16 @@ async def zibal_callback(request: Request, trackId: str = "", status: str = ""):
     if status not in ("1", "100"):
         # v2.12.9 (QA-USER): صفحه‌ی فارسی HTML به‌جای JSON خام
         return _payment_failed_html("پرداخت لغو شد یا ناموفق بود.")
-    with m._conn() as c:
-        row = c.execute("SELECT * FROM orders WHERE txid = ?", (trackId,)).fetchone()
+    order_found = m.find_order_by_gateway_ref(trackId)
+    row = order_found
     if not row:
         return _payment_failed_html("سفارش پیدا نشد. لطفاً با پشتیبانی تماس بگیرید.")
     order = dict(row)
     amount = int(order["amount_toman"])
     verify_result = await asyncio.to_thread(m.verify_zibal_payment, trackId, amount)
-    # v2.23.9 (AUDIT-47 51-b#3): مثل زرین‌پال — شبکهٔ blocking خارج از loop.
     if verify_result.get("ok"):
-        with m._conn_immediate() as c:
-            cur = c.execute(
-                "UPDATE orders SET status = 'paid', pay_method = 'zibal', paid_at = ? "
-                "WHERE id = ? AND status = 'pending'",
-                (m._now(), order["id"]),
-            )
-            if cur.rowcount == 0:
-                # v2.23.2 (AUDIT-45/② — MED): همان فیکس زرین‌پال — پولِ
-                # قبض‌شده در درگاه نباید گم شود؛ به کیف پول واریز می‌شود.
-                _cred = m.credit_gateway_capture(
-                    int(order["user_id"]), amount, "zibal",
-                    tx_ref=str(trackId or ""),
-                )
-                if _cred.get("ok"):
-                    try:
-                        await m._notify_user_async(int(order["user_id"]),
-                            f"💳 این فاکتور قبلاً پرداخت شده بود، ولی پرداخت دوم شما از درگاه دریافت شد.\n\n"
-                            f"💰 {m.fa_digits(amount)} تومان به کیف پول شما واریز شد "
-                            f"(کد پیگیری: {verify_result.get('ref_id', '-')}).\n"
-                            f"موجودی برای تمدید/خرید بعدی قابل استفاده است.")
-                    except Exception as _e:
-                        print(f"⚠️ [zibal_callback] overpay notify failed: {_e}", flush=True)
-                    return _payment_overpay_credited_html(
-                        amount, str(verify_result.get("ref_id", "-")))
-                return _payment_already_processed_html()
-        plan_name = order["plan"]
-        pricing = m.get_pricing(plan_name)
-        days = int(pricing["duration_days"] or 30) if pricing else 30
-        if plan_name == getattr(m, "DEDICATED_BOT_PLAN", "ربات اختصاصی"):
-            m.log_action(order["user_id"], "dedicated_bot_paid_gateway", f"order={order['id']}")
-        else:
-            # v2.23.9 (AUDIT-47 51-a#6): تحویلِ جبران‌پذیر — همان فیکسِ
-            # زرین‌پال؛ tx_ref همان trackId است تا re-callback دوباره واریز
-            # نکند (credit_gateway_capture روی ref اتمیک است).
-            try:
-                m.create_subscription(order["user_id"], plan_name, days)
-            except Exception as _se:
-                print(f"⚠️ [zibal_callback] create_subscription failed: {_se}", flush=True)
-                _cred = m.credit_gateway_capture(
-                    int(order["user_id"]), amount, "zibal",
-                    tx_ref=str(trackId or ""),
-                )
-                try:
-                    await m._notify_user_async(int(order["user_id"]),
-                        "✅ پرداخت شما دریافت شد ولی فعال‌سازیِ خودکارِ اشتراک موقتاً ناموفق بود.\n\n"
-                        f"💰 {m.fa_digits(amount)} تومان به کیف پول شما واریز شد "
-                        f"(کد پیگیری: {verify_result.get('ref_id', '-')}) — می‌توانید همین "
-                        "مبلغ را برای فعال‌سازی/تمدید از کیف پول خرج کنید. از دردسر "
-                        "واقع‌آمده پوزش می‌خواهیم.")
-                except Exception as _ne:
-                    print(f"⚠️ [zibal_callback] subfail notify failed: {_ne}", flush=True)
-                return _payment_success_html(verify_result.get("ref_id", "-"))
-        # v2.17.0: اگر فاکتورِ دسته‌جمعی بود، لایسنس‌های اعضا را بساز/بفرست
-        try:
-            m.maybe_fulfill_group_order(order_id=order["id"])
-        except Exception as _ge:
-            print(f"⚠️ [zibal_callback] group fulfill failed: {_ge}")
-        # v2.12.9 (QA-USER): تاییدِ تلگرامیِ فارسی به کاربر
-        try:
-            plan_label = pricing.get("label") if pricing else plan_name
-            await m._notify_user_async(int(order["user_id"]),
-                f"✅ پرداخت شما با موفقیت ثبت شد!\n\n"
-                f"🧾 پلن: {plan_label or plan_name}\n"
-                f"📅 مدت: {days} روز\n"
-                f"💳 روش: Zibal\n"
-                f"🔢 کد پیگیری: {verify_result.get('ref_id', '-')}\n\n"
-                f"اشتراک شما فعال شد. لطفاً در ربات دوباره /start بزنید.")
-        except Exception as _e:
-            print(f"⚠️ [zibal_callback] notify user failed: {_e}", flush=True)
-        return _payment_success_html(verify_result.get("ref_id", "-"))
-    # v2.14.2 (BUG-23w): متن استثنای verify به صفحه‌ی HTML کاربر نچکه
+        fulfilled = m.fulfill_gateway_payment(str(trackId or ""), "zibal", amount, order_id=order["id"])
+        return await _gateway_fulfill_response(m, fulfilled, verify_result, amount, "Zibal")
     return _payment_failed_html(_safe_gateway_error(verify_result.get("error", "verify_failed"), "zibal_callback"))
 
 # ─── v2.8.5: Account Settings + Chat API ─────────────────────────────
@@ -3280,7 +3220,17 @@ class _LocalLive:
 
     async def send(self, chat_id: int, text: str):
         entity = await self.client.get_entity(chat_id)
-        result = await self.client.send_message(entity, text)
+        try:
+            result = await self.client.send_message(entity, text)
+        except Exception as send_exc:
+            wait = getattr(send_exc, "seconds", None)
+            if wait is not None or type(send_exc).__name__ == "FloodWaitError":
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"FloodWait {int(wait or 30)}s",
+                    headers={"Retry-After": str(int(wait or 30))},
+                )
+            raise
         return {"message_id": result.id, "date": result.date.isoformat() if result.date else None}
 
 
@@ -3304,6 +3254,8 @@ class _IpcLive:
                 raise HTTPException(503, "اکانت هنوز وصل نشده — صبر کن")
             if err == "forbidden":
                 raise HTTPException(403, "این اکانت متعلق به شما نیست")
+            if err == "flood_wait":
+                return resp
             raise HTTPException(500, "خطا در ارتباط با سلف")
         return resp
 
@@ -3318,6 +3270,12 @@ class _IpcLive:
 
     async def send(self, chat_id: int, text: str):
         resp = await self._call("send", chat_id=chat_id, text=text)
+        if resp.get("error") == "flood_wait":
+            raise HTTPException(
+                status_code=429,
+                detail=f"FloodWait {int(resp.get('retry_after') or 30)}s",
+                headers={"Retry-After": str(int(resp.get("retry_after") or 30))},
+            )
         return {"message_id": resp.get("message_id"), "date": resp.get("date")}
 
 
@@ -3395,14 +3353,9 @@ async def user_update_account_settings(req: AccountSettingsUpdate, request: Requ
         raise HTTPException(404, "اکانت در config نیست")
     changes = []
     if req.phone is not None:
-        cfg[tag]["phone"] = req.phone
-        changes.append("phone")
-    if req.api_id is not None:
-        cfg[tag]["api_id"] = req.api_id
-        changes.append("api_id")
-    if req.api_hash is not None:
-        cfg[tag]["api_hash"] = req.api_hash
-        changes.append("api_hash")
+        raise HTTPException(400, "تغییر شماره از پنل کاربر مجاز نیست")
+    if req.api_id is not None or req.api_hash is not None:
+        raise HTTPException(400, "تغییر api_id/api_hash از پنل کاربر مجاز نیست")
     if req.proxy is not None:
         # اعتبارسنجی فرمت پروکسی
         p = req.proxy
@@ -3502,6 +3455,9 @@ async def user_send_message(chat_id: int, req: SendMessageRequest, request: Requ
     except HTTPException:
         raise
     except Exception as e:
+        if type(e).__name__ == "FloodWaitError" or getattr(e, "seconds", None) is not None:
+            wait = int(getattr(e, "seconds", 30) or 30)
+            raise HTTPException(status_code=429, detail=f"FloodWait {wait}s", headers={"Retry-After": str(wait)})
         # v2.13.0 (DEBUG-2 EXC-LEAK): don't leak exception details to client.
         print(f"❌ [endpoint] Send message error: {type(e).__name__}: {e}")
         raise HTTPException(500, "خطا در ارسال پیام — با پشتیبانی تماس بگیرید.")
@@ -3616,6 +3572,8 @@ async def user_get_live_session(request: Request):
     acc = cfg.get(tag)
     if not acc:
         raise HTTPException(404, "اکانت پیدا نشد")
+    if not m.account_belongs_to(acc, tag, uid):
+        raise HTTPException(403, "این اکانت متعلق به شما نیست")
     return {
         "tag": tag,
         "tg_user_id": acc.get("tg_user_id"),

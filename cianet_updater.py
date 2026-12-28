@@ -28,7 +28,7 @@ from typing import Optional, Tuple
 log = logging.getLogger("cianet.updater")
 
 # ─── Constants ───
-REPO_URL = "https://github.com/CiaNetIR/CiaNet.ir.git"
+REPO_URL = "https://github.com/CiaNetIR/selfbot-panel.git"
 BRANCH = os.environ.get("CIANET_BRANCH", "main")
 INSTALL_DIR = os.environ.get("CIANET_INSTALL_DIR", "/opt/cianet")
 
@@ -489,6 +489,17 @@ def apply_update(repo_dir: str = None, restart: bool = True, main_loop: object =
 
         # 2. backup
         backup_path = _backup_main_py(repo_dir)
+        try:
+            from cianet.core import build_backup_zip
+            os.makedirs(os.path.join(repo_dir, "backups"), exist_ok=True)
+            db_backup = os.path.join(
+                repo_dir, "backups",
+                "pre-update-" + time.strftime("%Y-%m-%d_%H%M%S") + ".zip",
+            )
+            if not build_backup_zip(db_backup):
+                return False, "❌ pre-update database backup failed — update aborted"
+        except Exception as _db_bak_e:
+            return False, f"❌ pre-update database backup failed: {_db_bak_e}"
         # F-01: کامیت فعلی را قبل از reset نگه دار — مسیر rollback بعد از
         # شکست pip به old_commit اشاره می‌کرد بدون آنکه تعریف شود (F821).
         old_commit = get_local_commit(repo_dir)

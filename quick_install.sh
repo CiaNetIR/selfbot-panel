@@ -45,13 +45,13 @@ echo ""
 # ─── ۱. Clone (اگه وجود نداره) ───
 if [ ! -d "$INSTALL_DIR/.git" ]; then
     echo -e "${YELLOW}۱. Clone پروژه...${NC}"
-    git clone https://github.com/CiaNetIR/CiaNet.ir.git "$INSTALL_DIR" 2>&1 | tail -3
+    git clone https://github.com/CiaNetIR/selfbot-panel.git "$INSTALL_DIR" 2>&1 | tail -3
     git config --global --add safe.directory "$INSTALL_DIR" 2>/dev/null || true
-else
-    echo -e "${GREEN}۱. پروژه از قبل وجود داره — pull...${NC}"
+    else
+        echo -e "${GREEN}۱. پروژه از قبل وجود داره — pull...${NC}"
     cd "$INSTALL_DIR"
     git config --global --add safe.directory "$INSTALL_DIR" 2>/dev/null || true
-    git pull origin main 2>&1 | tail -3
+    sudo -u "$SERVICE_USER" git pull origin main 2>&1 | tail -3 || git pull origin main 2>&1 | tail -3
 fi
 
 cd "$INSTALL_DIR"
@@ -59,7 +59,7 @@ cd "$INSTALL_DIR"
 # ─── ۲. نصب pip + venv + python3 ───
 echo -e "${YELLOW}۲. نصب پیش‌نیازها...${NC}"
 apt-get update -qq 2>/dev/null || true
-apt-get install -y -qq python3 python3-pip python3-venv 2>&1 | tail -3
+apt-get install -y -qq git curl ca-certificates python3 python3-pip python3-venv 2>&1 | tail -3
 
 PYTHON_BIN=$(command -v python3 || echo /usr/bin/python3)
 
@@ -188,14 +188,16 @@ EOF
     if [ "$PANEL_PASS_SOURCE" = "random" ]; then
         echo -e "${GREEN}   env file ساخته شد (hash پسورد پنل در env ذخیره شد)${NC}"
     else
-        echo -e "${GREEN}   env file ساخته شد (پسورد پنل: $PANEL_PASS)${NC}"
+        echo -e "${GREEN}   env file ساخته شد (پسورد پنل همان مقداری است که وارد کردید)${NC}"
     fi
 fi
 chmod 600 "$ENV_FILE"
+chown "$SERVICE_USER:$SERVICE_USER" "$ENV_FILE" 2>/dev/null || true
 
 # همچنین برای install_service.sh که /etc/selfbot.env می‌خونه:
 cp "$ENV_FILE" /etc/selfbot.env 2>/dev/null || true
 chmod 600 /etc/selfbot.env
+chown "$SERVICE_USER:$SERVICE_USER" /etc/selfbot.env 2>/dev/null || true
 
 # ─── ۶. config.json ───
 echo -e "${YELLOW}۶. ساخت config.json...${NC}"
@@ -313,7 +315,7 @@ if curl -s http://localhost:8000/api/health 2>/dev/null | grep -q "ok"; then
     if [ "$PANEL_PASS_SOURCE" = "random" ]; then
         echo -e "  🔑 password: ${YELLOW}پسورد تصادفی که در مرحله‌ی ۵ نمایش داده شد${NC}"
     elif [ "$PANEL_PASS_SOURCE" = "user" ]; then
-        echo -e "  🔑 password: ${BLUE}$PANEL_ADMIN_PASS${NC}"
+        echo -e "  🔑 password: ${YELLOW}همان پسوردی که هنگام نصب وارد کردید${NC}"
     else
         echo -e "  🔑 password: ${YELLOW}پسورد پنل از نصب قبلی بدون تغییر باقی مونده${NC}"
     fi

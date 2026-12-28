@@ -61,8 +61,9 @@ SERVICE_USER=""
 if [ -n "$EXISTING_SERVICE" ]; then
     echo -e "${GREEN}✓ سرویس موجود پیدا شد: ${EXISTING_SERVICE}.service${NC}"
     SERVICE_USER=$(systemctl show -p User "${EXISTING_SERVICE}.service" 2>/dev/null | cut -d= -f2)
-    if [ -z "$SERVICE_USER" ] || [ "$SERVICE_USER" = "" ]; then
-        SERVICE_USER="root"
+    if [ -z "$SERVICE_USER" ] || [ "$SERVICE_USER" = "" ] || [ "$SERVICE_USER" = "root" ]; then
+        echo "پنل نباید با کاربر root اجرا شود (must not be root)."
+        exit 1
     fi
     echo -e "${GREEN}  user: ${SERVICE_USER}${NC}"
 else
@@ -87,7 +88,8 @@ fi
 # اگر user پیدا شده root نباشه ولی وجود نداشته باشه، fallback
 if [ "$SERVICE_USER" != "root" ] && ! id "$SERVICE_USER" >/dev/null 2>&1; then
     echo -e "${YELLOW}⚠️  کاربر ${SERVICE_USER} وجود نداره — استفاده از root${NC}"
-    SERVICE_USER="root"
+    echo "پنل نباید با کاربر root اجرا شود (must not be root)."
+    exit 1
 fi
 
 echo ""
@@ -381,7 +383,7 @@ name=cloudflared-stable
 baseurl=https://pkg.cloudflare.com/cloudflared/rpm
 enabled=1
 type=rpm-md
-gpgcheck=0
+gpgcheck=1
 EOF
                     yum install -y cloudflared 2>&1 | tail -3
                 else

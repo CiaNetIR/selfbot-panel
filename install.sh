@@ -31,7 +31,7 @@ fi
 INSTALL_DIR="/opt/cianet"
 SERVICE_NAME="selfbot"
 VENV_DIR="$INSTALL_DIR/.venv"
-REPO_URL="https://github.com/CiaNetIR/CiaNet.ir.git"
+REPO_URL="https://github.com/CiaNetIR/selfbot-panel.git"
 LICENSE_API="https://license.cianet.ir/api/verify"
 
 echo ""
@@ -185,7 +185,16 @@ print_ok "venv ساخته شد و پیش‌نیازها نصب شدند"
 # ─── Create /etc/selfbot.env ────────────────────────────
 print_step "ساخت /etc/selfbot.env..."
 ENV_FILE="/etc/selfbot.env"
-PASS_HASH=$(echo -n "$PANEL_ADMIN_PASS_INPUT" | sha256sum | awk '{print "sha256:"$1}')
+if [ -f "$ENV_FILE" ]; then
+    print_warn "فایل env از قبل وجود دارد — مقادیر فعلی حفظ می‌شوند."
+    chmod 600 "$ENV_FILE"
+    chown cianet:cianet "$ENV_FILE"
+else
+PASS_HASH=$(PANEL_PASS_ENV="$PANEL_ADMIN_PASS_INPUT" "$VENV_DIR/bin/python" -c "import os; from passlib.hash import bcrypt; print(bcrypt.hash(os.environ['PANEL_PASS_ENV']))")
+if [ -z "$PASS_HASH" ]; then
+    print_err "ساخت هش bcrypt ناموفق بود"
+    exit 1
+fi
 
 cat > "$ENV_FILE" << EOF
 # CiaNet environment
@@ -214,6 +223,7 @@ fi
 chmod 600 "$ENV_FILE"
 chown cianet:cianet "$ENV_FILE"
 print_ok "env file ساخته شد"
+fi
 
 # ─── Create systemd service ────────────────────────────
 print_step "ساخت systemd service..."
@@ -239,7 +249,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/cianet /etc/cianet /var/log /tmp
+ReadWritePaths=/opt/cianet /etc/cianet /etc/selfbot.env /var/log /tmp
 RestartSec=10
 StandardOutput=journal
 StandardError=journal

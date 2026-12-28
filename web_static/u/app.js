@@ -8,7 +8,7 @@ function getStoredLicense() {
   return localStorage.getItem(STORAGE_KEY_LICENSE) || '';
 }
 function setStoredLicense(code) {
-  localStorage.setItem(STORAGE_KEY_LICENSE, code);
+  // License codes are no longer persisted in the browser.
 }
 function clearStored() {
   localStorage.removeItem(STORAGE_KEY_LICENSE);
@@ -97,7 +97,6 @@ async function handleLogin() {
 
     try {
       await apiCall('POST', '/api/user/login', { license_code: licenseCode });
-      setStoredLicense(licenseCode);
       window.location.href = 'dashboard.html';
     } catch (err) {
       errBox.textContent = err.message;
@@ -125,10 +124,6 @@ function handleLogout() {
 
 // ─── Auth guard ───
 async function requireAuth() {
-  if (!getStoredLicense()) {
-    window.location.href = 'login.html';
-    return null;
-  }
   try {
     return await apiCall('GET', '/api/user/me');
   } catch (err) {
