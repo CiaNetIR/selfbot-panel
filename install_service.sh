@@ -53,7 +53,7 @@ fi
 PYTHON_BIN=$(which python3)
 if [ -z "$PYTHON_BIN" ]; then
     echo -e "${RED}❌ python3 نصب نیست!${NC}"
-    apt update && apt install -y python3 python3-pip
+    apt update && apt install -y python3 python3-pip python3-venv
     PYTHON_BIN=$(which python3)
 fi
 echo -e "${GREEN}🐍 Python:${NC} $PYTHON_BIN"
@@ -167,9 +167,10 @@ if ! systemctl is-active --quiet "$SERVICE"; then
     exit 0
 fi
 
-# چک کن پروسه‌ی پایتون هست
-if ! pgrep -f "python3 main.py all" > /dev/null; then
-    echo "$(date): python3 process not found, restarting..." >> /var/log/selfbot-watchdog.log
+# اگر unit فعال است ولی MainPID صفر است، سرویس را ری‌استارت کن.
+MAINPID=$(systemctl show -p MainPID --value "$SERVICE" 2>/dev/null || echo 0)
+if [ -z "$MAINPID" ] || [ "$MAINPID" = "0" ]; then
+    echo "$(date): $SERVICE MainPID missing, restarting..." >> /var/log/selfbot-watchdog.log
     systemctl restart "$SERVICE"
 fi
 EOF

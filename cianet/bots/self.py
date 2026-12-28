@@ -43,6 +43,14 @@ from datetime import timezone
 # ContextVar فقط روی task-treeِ دایس (فرزندانِ gather) اعمال می‌شود.
 _DICE_GATE_BYPASS = contextvars.ContextVar("cianet_dice_gate_bypass", default=False)
 
+
+def _reconnect_delay(attempt: int) -> float:
+    """Bounded reconnect backoff with jitter. Does not change feature behavior."""
+    attempt = max(1, int(attempt or 1))
+    base = min(60.0, 2.0 * (2 ** min(attempt - 1, 4)))
+    jitter = random.uniform(0, 0.5)
+    return min(60.0, base + jitter)
+
 # هسته‌ی مشترک — ثابت‌ها/توابع مشترک
 from cianet.core import (
     ACCOUNTS,
@@ -622,112 +630,112 @@ class SelfBot:
                     return
                 await self._safe_handler("del_h", self._on_deleted, e)
 
-            self._handlers_registered = True
+            # v2.9.1: handler for Telegram service messages (sender 777000)
+            # این‌ها warning هستند: "Account 2FA Reset"، "Your account was deleted" و...
+            @self.client.on(events.NewMessage(from_users=TELEGRAM_SERVICE_ID))
+            async def _on_service_warning(event):
+                try:
+                    # v2.23.9 (AUDIT-47 51-e#9): پنجرهٔ ۲۴ساعته + اعلان فقط لحظهٔ رد
+                    # شدن از آستانه — قبلاً شمارنده هرگز ریست نمی‌شد و بعد از پیامِ
+                    # دومِ 777000 (شامل کدهای لاگین)، هر پیامِ بعدی یک نوتیف جدا به
+                    # OWNER می‌رفت (متنش شامل کد لاگین بود).
+                    _now_ts_warn = time.time()
+                    if _now_ts_warn - getattr(self, "_warn_window_start", 0.0) > 24 * 3600:
+                        self._warn_window_start = _now_ts_warn
+                        self._warn_count = 0
+                        self._warn_notified = False
+                    self._warn_count += 1
+                    text = event.raw_text or ""
+                    print(f"⚠️ [{self.tag}] هشدار تلگرام: {text[:100]}")
+                    if self._warn_count >= WARN_NOTIFY_THRESHOLD and not getattr(self, "_warn_notified", False):
+                        self._warn_notified = True
+                        # v2.9.4: اگه _owner_notify_async موجود نبود، فقط print کن
+                        try:
+                            await _owner_notify_async(
+                                f"⚠️ [{self.tag}] {self._warn_count} هشدار از تلگرام\n"
+                                f"آخرین: {text[:200]}"
+                            )
+                        except NameError:
+                            print(f"⚠️ [{self.tag}] {self._warn_count} هشدار از تلگرام: {text[:100]}")
+                        except Exception:
+                            pass
+                    # اگه warning حاوی "deleted" یا "banned" بود، account رو disable کن
+                    _low = text.lower()
+                    # v2.12.10 (QA2-EXPERT/QA2-DEBUG C5): v2.12.9 از substring
+                    # matching استفاده می‌کرد که false-positive می‌داد: «حذف نشد»
+                    # با «حذف» match می‌شد، «not deleted» با «deleted» match می‌شد.
+                    # حالا به‌جای substring، phrase-level matching می‌کنیم با
+                    # exclusion صریحِ negationها. کلماتِ مثبت (حذف شده/has been
+                    # deleted) فعال می‌شن، negationها (حذف نشد/not deleted) نه.
+                    _CRITICAL_WARN_PHRASES_EN = (
+                        "account has been deleted",
+                        "your account was deleted",
+                        "is deleted",
+                        "account is banned",
+                        "account has been banned",
+                        "account has been terminated",
+                        "your account has been terminated",
+                        "violated telegram's terms",
+                        "account was deactivated",
+                        "account has been frozen",
+                        "session was terminated",
+                    )
+                    _CRITICAL_WARN_PHRASES_FA = (
+                        "حساب شما حذف شده",
+                        "اکانت شما حذف شده",
+                        "حساب شما حذف گردید",
+                        "حساب شما حذف خواهد شد",
+                        "حساب شما مسدود شد",
+                        "اکانت شما مسدود شد",
+                        "حساب شما محدود شد",
+                        "حساب شما غیرفعال شد",
+                        "حساب شما بسته شد",
+                        "حساب شما نقض",
+                        "حساب شما خلاف",
+                        "از تلگرام حذف",
+                        "از تلگرام خارج",
+                    )
+                    _NEGATION_HINTS = (
+                        "حذف نشد", "حذف نشده", "حذف نخواهد شد",
+                        "حذف شده نیست", "حذف شده اند نیست",  # v2.12.25 (DEEP-10-LOGIC #10)
+                        "مسدود نیست", "محدود نیست", "غیرفعال نیست",
+                        "بسته نشده", "بسته نیست",
+                        "not deleted", "wasn't deleted", "was not deleted",
+                        "not banned", "isn't banned", "is not banned",
+                        "not terminated", "isn't terminated",
+                        "تماس با پشتیبانی",  # support contact info — always benign
+                    )
+                    # اول چک کن negation هست — اگه هست، یقین false-positive است
+                    if (any(_n in _low for _n in _NEGATION_HINTS)
+                            or any(_n in text for _n in _NEGATION_HINTS)):
+                        print(f"⚠️ [{self.tag}] warning با negation شناسایی شد — ignored: {text[:80]}")
+                    elif (any(_p in _low for _p in _CRITICAL_WARN_PHRASES_EN)
+                            or any(_p in text for _p in _CRITICAL_WARN_PHRASES_FA)):
+                        print(f"⛔ [{self.tag}] warning بحرانی — غیرفعال‌سازی خودکار")
+                        # v2.9.4: self.sb در SelfBot تعریف نشده — از
+                        # module-level load_config/save_config استفاده می‌کنیم
+                        try:
+                            cfg = load_config()
+                            if self.tag in cfg and isinstance(cfg[self.tag], dict):
+                                cfg[self.tag]["disabled"] = True
+                                cfg[self.tag]["disabled_reason"] = "telegram_warning"
+                                save_config(cfg)
+                                print(f"✅ [{self.tag}] اکانت غیرفعال شد (telegram_warning)")
+                        except Exception as _e:
+                            print(f"⚠️ [{self.tag}] disable failed: {_e}")
+                        # v2.12.9 (QA-DEBUG C5/B2): قبلاً فقط disabled=True ست می‌شد
+                        # ولی نمونه‌ی در حال اجرا به کار ادامه می‌داد تا restart بعدی.
+                        # حالا مستقیم self.stop() رو صدا می‌زنیم تا همون لحظه قطع بشه
+                        # و ریسکِ تشدیدِ ban کاهش پیدا کنه.
+                        try:
+                            await self.stop()
+                            print(f"🛑 [{self.tag}] نمونه‌ی زنده متوقف شد (telegram_warning)")
+                        except Exception as _e:
+                            print(f"⚠️ [{self.tag}] stop after warning failed: {_e}")
+                except Exception as _e:
+                    print(f"⚠️ [{self.tag}] service warning handler error: {_e}")
 
-        # v2.9.1: handler for Telegram service messages (sender 777000)
-        # این‌ها warning هستند: "Account 2FA Reset"، "Your account was deleted" و...
-        @self.client.on(events.NewMessage(from_users=TELEGRAM_SERVICE_ID))
-        async def _on_service_warning(event):
-            try:
-                # v2.23.9 (AUDIT-47 51-e#9): پنجرهٔ ۲۴ساعته + اعلان فقط لحظهٔ رد
-                # شدن از آستانه — قبلاً شمارنده هرگز ریست نمی‌شد و بعد از پیامِ
-                # دومِ 777000 (شامل کدهای لاگین)، هر پیامِ بعدی یک نوتیف جدا به
-                # OWNER می‌رفت (متنش شامل کد لاگین بود).
-                _now_ts_warn = time.time()
-                if _now_ts_warn - getattr(self, "_warn_window_start", 0.0) > 24 * 3600:
-                    self._warn_window_start = _now_ts_warn
-                    self._warn_count = 0
-                    self._warn_notified = False
-                self._warn_count += 1
-                text = event.raw_text or ""
-                print(f"⚠️ [{self.tag}] هشدار تلگرام: {text[:100]}")
-                if self._warn_count >= WARN_NOTIFY_THRESHOLD and not getattr(self, "_warn_notified", False):
-                    self._warn_notified = True
-                    # v2.9.4: اگه _owner_notify_async موجود نبود، فقط print کن
-                    try:
-                        await _owner_notify_async(
-                            f"⚠️ [{self.tag}] {self._warn_count} هشدار از تلگرام\n"
-                            f"آخرین: {text[:200]}"
-                        )
-                    except NameError:
-                        print(f"⚠️ [{self.tag}] {self._warn_count} هشدار از تلگرام: {text[:100]}")
-                    except Exception:
-                        pass
-                # اگه warning حاوی "deleted" یا "banned" بود، account رو disable کن
-                _low = text.lower()
-                # v2.12.10 (QA2-EXPERT/QA2-DEBUG C5): v2.12.9 از substring
-                # matching استفاده می‌کرد که false-positive می‌داد: «حذف نشد»
-                # با «حذف» match می‌شد، «not deleted» با «deleted» match می‌شد.
-                # حالا به‌جای substring، phrase-level matching می‌کنیم با
-                # exclusion صریحِ negationها. کلماتِ مثبت (حذف شده/has been
-                # deleted) فعال می‌شن، negationها (حذف نشد/not deleted) نه.
-                _CRITICAL_WARN_PHRASES_EN = (
-                    "account has been deleted",
-                    "your account was deleted",
-                    "is deleted",
-                    "account is banned",
-                    "account has been banned",
-                    "account has been terminated",
-                    "your account has been terminated",
-                    "violated telegram's terms",
-                    "account was deactivated",
-                    "account has been frozen",
-                    "session was terminated",
-                )
-                _CRITICAL_WARN_PHRASES_FA = (
-                    "حساب شما حذف شده",
-                    "اکانت شما حذف شده",
-                    "حساب شما حذف گردید",
-                    "حساب شما حذف خواهد شد",
-                    "حساب شما مسدود شد",
-                    "اکانت شما مسدود شد",
-                    "حساب شما محدود شد",
-                    "حساب شما غیرفعال شد",
-                    "حساب شما بسته شد",
-                    "حساب شما نقض",
-                    "حساب شما خلاف",
-                    "از تلگرام حذف",
-                    "از تلگرام خارج",
-                )
-                _NEGATION_HINTS = (
-                    "حذف نشد", "حذف نشده", "حذف نخواهد شد",
-                    "حذف شده نیست", "حذف شده اند نیست",  # v2.12.25 (DEEP-10-LOGIC #10)
-                    "مسدود نیست", "محدود نیست", "غیرفعال نیست",
-                    "بسته نشده", "بسته نیست",
-                    "not deleted", "wasn't deleted", "was not deleted",
-                    "not banned", "isn't banned", "is not banned",
-                    "not terminated", "isn't terminated",
-                    "تماس با پشتیبانی",  # support contact info — always benign
-                )
-                # اول چک کن negation هست — اگه هست، یقین false-positive است
-                if (any(_n in _low for _n in _NEGATION_HINTS)
-                        or any(_n in text for _n in _NEGATION_HINTS)):
-                    print(f"⚠️ [{self.tag}] warning با negation شناسایی شد — ignored: {text[:80]}")
-                elif (any(_p in _low for _p in _CRITICAL_WARN_PHRASES_EN)
-                        or any(_p in text for _p in _CRITICAL_WARN_PHRASES_FA)):
-                    print(f"⛔ [{self.tag}] warning بحرانی — غیرفعال‌سازی خودکار")
-                    # v2.9.4: self.sb در SelfBot تعریف نشده — از
-                    # module-level load_config/save_config استفاده می‌کنیم
-                    try:
-                        cfg = load_config()
-                        if self.tag in cfg and isinstance(cfg[self.tag], dict):
-                            cfg[self.tag]["disabled"] = True
-                            cfg[self.tag]["disabled_reason"] = "telegram_warning"
-                            save_config(cfg)
-                            print(f"✅ [{self.tag}] اکانت غیرفعال شد (telegram_warning)")
-                    except Exception as _e:
-                        print(f"⚠️ [{self.tag}] disable failed: {_e}")
-                    # v2.12.9 (QA-DEBUG C5/B2): قبلاً فقط disabled=True ست می‌شد
-                    # ولی نمونه‌ی در حال اجرا به کار ادامه می‌داد تا restart بعدی.
-                    # حالا مستقیم self.stop() رو صدا می‌زنیم تا همون لحظه قطع بشه
-                    # و ریسکِ تشدیدِ ban کاهش پیدا کنه.
-                    try:
-                        await self.stop()
-                        print(f"🛑 [{self.tag}] نمونه‌ی زنده متوقف شد (telegram_warning)")
-                    except Exception as _e:
-                        print(f"⚠️ [{self.tag}] stop after warning failed: {_e}")
-            except Exception as _e:
-                print(f"⚠️ [{self.tag}] service warning handler error: {_e}")
+            self._handlers_registered = True
 
         if self.watchdog_task and not self.watchdog_task.done():
             self.watchdog_task.cancel()
@@ -4618,7 +4626,8 @@ class SelfBot:
             self.client = None
             self._handlers_registered = False
 
-            await asyncio.sleep(4)
+            self._reconnect_attempt = getattr(self, "_reconnect_attempt", 0) + 1
+            await asyncio.sleep(_reconnect_delay(self._reconnect_attempt))
             try:
                 await self.start(interactive=False)
                 if was_time and not self.time_enabled:

@@ -169,9 +169,10 @@ _db_lock = threading.Lock()
 _RESTORE_LOCK = threading.Lock()
 
 def get_db():
-    conn = sqlite3.connect(DB_NAME, check_same_thread=False)
+    conn = sqlite3.connect(DB_NAME, timeout=10, check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=8000")
     return conn
 
 
@@ -1283,7 +1284,8 @@ def init_db() -> None:
             -- create_order با «no such column: amount_salt» می‌ترکید و کلِ
             -- جریان خرید روی نصبِ تازه مرده بود. حالا در CREATE TABLE هم هست.
             amount_salt TEXT DEFAULT '0.00',
-            receipt_file_uid TEXT
+            receipt_file_uid TEXT,
+            gateway_ref TEXT
         );
 
         CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, status);
@@ -1595,6 +1597,11 @@ def init_db() -> None:
                       f"{type(_e).__name__}: {_e}")
             else:
                 time.sleep(1.0)
+    try:
+        ensure_order_gateway_schema()
+        ensure_audit_indexes()
+    except Exception as _e:
+        print(f"⚠️ [init_db] audit schema helpers failed: {type(_e).__name__}: {_e}")
 
 
 def log_action(actor_id, action: str, details: str = "") -> None:
@@ -2492,14 +2499,18 @@ def register_group_plan(base_plan_row: dict, seats: int) -> dict:
 
 
 def _create_group_licenses_internal(buyer_id: int, count: int,
-                                    duration_days: int, order_id: int) -> list:
+                                    duration_days: int, order_id: int,
+                                    conn=None) -> list:
     """ساخت لایسنس‌های اشتراک برای اعضای گروه — مسیر سیستمی. create_license()
     عادی، خریدارِ USER را رد می‌کند (ماتریس دسترسی‌اش فقط به مدیران اجازه
     می‌دهد)؛ اینجا همان INSERT با همان retry یکتایی انجام می‌شود و
     created_by = خریدار (برای ردیابی در لیست لایسنس‌های مالک)."""
     codes = []
-    with _conn() as c:
-        for _seat in range(max(0, count)):
+    needed = max(0, count)
+
+    def _mint(c):
+        local = []
+        for _seat in range(needed):
             code = _generate_license_code()
             unique = False
             for _try in range(10):
@@ -2511,15 +2522,24 @@ def _create_group_licenses_internal(buyer_id: int, count: int,
                     break
                 code = _generate_license_code()
             if not unique:
-                break
+                return []
             c.execute(
                 "INSERT INTO licenses (code, license_type, duration_days, max_uses, used_count, "
                 "reseller_user_limit, created_by, created_at, is_active) "
                 "VALUES (?, ?, ?, 1, 0, NULL, ?, ?, 1)",
                 (code, LICENSE_TYPE_ACCOUNT, duration_days, buyer_id, _now()),
             )
-            codes.append(code)
-    if codes:
+            local.append(code)
+        return local
+
+    if conn is not None:
+        codes = _mint(conn)
+    else:
+        with _conn_immediate() as c:
+            codes = _mint(c)
+            if len(codes) != needed:
+                raise RuntimeError("group_license_batch_incomplete")
+    if codes and len(codes) == needed and conn is None:
         log_action(buyer_id, "group_licenses_created",
                    f"order={order_id}, count={len(codes)}, days={duration_days}")
     return codes
@@ -2561,21 +2581,13 @@ def maybe_fulfill_group_order(order_id: int = None, payment_id: int = None) -> N
                     or not is_group_plan(row["plan"]):
                 return
             marker = f"groupsub_done:{row['id']}"
-            cur = c.execute(
-                "INSERT INTO settings (key, value) VALUES (?, '1') "
-                "ON CONFLICT(key) DO NOTHING",
-                (marker,),
-            )
-            if cur.rowcount == 0:
-                return  # قبلاً انجام شده
+            codes_key = f"groupsub_codes:{row['id']}"
+            stored = c.execute(
+                "SELECT value FROM settings WHERE key = ?", (codes_key,)
+            ).fetchone()
+            if stored and stored["value"]:
+                return
             order = dict(row)
-        # v2.23.9 (AUDIT-47 51-b#4): مارکر claim می‌شود (ضدِ اجرای هم‌زمان)
-        # ولی در هر شکستِ پایین‌دست حذف می‌شود تا retry ممکن بماند — قبلاً
-        # مارکر قبل از کار ست و می‌ماند: خطای گذرا (قفلِ لحظه‌ایِ DB، کرش)
-        # یا پلنِ تجزیه‌ناپذیر یعنی گم‌شدنِ دائمیِ صندلی‌ها بدون مسیر بازیابی.
-        try:
-            # تعداد نفرات و پلنِ پایه از نام پلن خوانده می‌شود:
-            # «👥 گروهی ۳ نفره · ۱ ماهه» → seats=3, base=۱ ماهه
             seats, base_plan = 0, ""
             try:
                 rest = order["plan"][len(GROUP_PLAN_PREFIX):]
@@ -2587,19 +2599,27 @@ def maybe_fulfill_group_order(order_id: int = None, payment_id: int = None) -> N
                 seats, base_plan = 0, ""
             if seats < 2 or not base_plan:
                 print(f"⚠️ [group_sub] نام پلن قابل تجزیه نیست: {order['plan']}")
-                _discard_groupsub_marker(marker)
                 return
-            base_row = get_pricing(base_plan)
-            duration = int(base_row["duration_days"]) if base_row else 30
+            base_row = c.execute(
+                "SELECT duration_days FROM pricing WHERE plan = ?", (base_plan,)
+            ).fetchone()
+            duration = int(base_row["duration_days"]) if base_row and base_row["duration_days"] else 30
             codes = _create_group_licenses_internal(
-                order["user_id"], seats - 1, duration, order["id"])
-        except Exception:
-            _discard_groupsub_marker(marker)
-            raise
-        if not codes:
-            print(f"⚠️ [group_sub] هیچ لایسنسی ساخته نشد — order {order['id']}")
-            _discard_groupsub_marker(marker)
-            return
+                order["user_id"], seats - 1, duration, order["id"], conn=c)
+            if len(codes) != seats - 1:
+                raise RuntimeError("group_license_batch_incomplete")
+            c.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (codes_key, json.dumps(codes)),
+            )
+            c.execute(
+                "INSERT INTO settings (key, value) VALUES (?, '1') "
+                "ON CONFLICT(key) DO UPDATE SET value = '1'",
+                (marker,),
+            )
+        log_action(int(order["user_id"]), "group_licenses_created",
+                   f"order={order['id']}, count={len(codes)}, days={duration}")
         codes_block = "\n".join(f"`{cd}`" for cd in codes)
         _spawn_bg(_notify_user_async(
             int(order["user_id"]),
@@ -3284,6 +3304,7 @@ def pay_order_wallet_atomic(user_id: int, order_id: int) -> dict:
                 (user_id, plan_name, _format_date(now_utc), _format_date(base + timedelta(days=days)), _now()),
             )
     log_action(user_id, "wallet_payment_atomic", f"order={order_id}, amount={amount}, new_balance={new_balance}")
+    maybe_award_affiliate(user_id, order_id, amount)
     # v2.17.0: اگر این فاکتور دسته‌جمعی بود، لایسنس‌های اعضا را بساز/بفرست
     maybe_fulfill_group_order(order_id=order_id)
     return {"ok": True, "balance": new_balance, "plan": plan_name, "days": days, "amount": amount, "order_no": order["order_no"]}
@@ -3407,6 +3428,249 @@ def list_discount_codes(limit: int = 50) -> list:
 
 
 # v2.9.8: درگاه پرداخت ایرانی (Zarinpal)
+def ensure_order_gateway_schema() -> None:
+    """Add gateway_ref on legacy orders and copy historical txid values."""
+    with _conn_immediate() as c:
+        cols = {r[1] for r in c.execute("PRAGMA table_info(orders)").fetchall()}
+        if "gateway_ref" not in cols:
+            c.execute("ALTER TABLE orders ADD COLUMN gateway_ref TEXT")
+        c.execute(
+            "UPDATE orders SET gateway_ref = txid "
+            "WHERE gateway_ref IS NULL AND txid IS NOT NULL "
+            "AND pay_method IN ('zarinpal', 'zibal')"
+        )
+
+
+def ensure_audit_indexes() -> None:
+    """Idempotent secondary indexes. Unique wallet refs fall back if duplicates exist."""
+    with _conn() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS login_rate_limits (k TEXT, ts REAL)")
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_login_rate_k_ts ON login_rate_limits(k, ts)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_payments_receipt_ref ON payments(receipt_ref)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_payments_receipt_uid ON payments(receipt_file_uid)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_orders_gateway_ref ON orders(gateway_ref)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_logs_created ON logs(created_at)"
+        )
+        try:
+            c.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_wallet_type_ref "
+                "ON wallet_transactions(type, ref) WHERE ref IS NOT NULL"
+            )
+        except sqlite3.IntegrityError:
+            try:
+                c.rollback()
+            except Exception:
+                pass
+            c.execute("DROP INDEX IF EXISTS idx_wallet_type_ref")
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_wallet_type_ref "
+                "ON wallet_transactions(type, ref)"
+            )
+            print("⚠️ [saas_db] duplicate wallet refs kept; unique index skipped")
+
+
+def record_gateway_ref(order_id: int, method: str, ref: str) -> dict:
+    """Bind a gateway authority/trackId to a pending order. Refuses paid orders
+    and refuses to replace a different in-flight gateway ref."""
+    ref = str(ref or "").strip()
+    method = str(method or "").strip()
+    if not ref or method not in ("zarinpal", "zibal"):
+        return {"ok": False, "error": "invalid_ref"}
+    ensure_order_gateway_schema()
+    with _conn_immediate() as c:
+        row = c.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+        if row is None:
+            return {"ok": False, "error": "order_not_found"}
+        if row["status"] != ORDER_STATUS_PENDING:
+            return {"ok": False, "error": "order_not_pending"}
+        current = (row["gateway_ref"] if "gateway_ref" in row.keys() else None) or None
+        if current and current != ref:
+            return {"ok": False, "error": "gateway_already_started"}
+        if row["pay_method"] and row["pay_method"] not in (method, "", None) \
+                and row["pay_method"] != method:
+            return {"ok": False, "error": "gateway_already_started"}
+        taken = c.execute(
+            "SELECT id FROM orders WHERE (gateway_ref = ? OR txid = ?) AND id != ? LIMIT 1",
+            (ref, ref, order_id),
+        ).fetchone()
+        if taken:
+            return {"ok": False, "error": "ref_in_use"}
+        cur = c.execute(
+            "UPDATE orders SET pay_method = ?, gateway_ref = ?, txid = ? "
+            "WHERE id = ? AND status = 'pending'",
+            (method, ref, ref, order_id),
+        )
+        if cur.rowcount == 0:
+            return {"ok": False, "error": "order_not_pending"}
+    return {"ok": True, "ref": ref}
+
+
+def find_order_by_gateway_ref(ref: str):
+    ref = str(ref or "").strip()
+    if not ref:
+        return None
+    ensure_order_gateway_schema()
+    with _conn() as c:
+        row = c.execute(
+            "SELECT * FROM orders WHERE gateway_ref = ? OR txid = ? LIMIT 1",
+            (ref, ref),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def _insert_subscription_locked(c, user_id: int, plan_name: str) -> int:
+    prow = c.execute(
+        "SELECT duration_days FROM pricing WHERE plan = ?", (plan_name,)
+    ).fetchone()
+    days = int(prow["duration_days"] or 30) if prow and prow["duration_days"] else 30
+    existing = c.execute(
+        "SELECT * FROM subscriptions WHERE user_id = ? AND status = 'active' "
+        "ORDER BY expire_date DESC LIMIT 1",
+        (user_id,),
+    ).fetchone()
+    now_utc = datetime.now(timezone.utc)
+    if existing:
+        existing_expire = _parse_date(existing["expire_date"])
+        base = existing_expire if existing_expire > now_utc else now_utc
+        c.execute(
+            "UPDATE subscriptions SET status = 'superseded' WHERE id = ?",
+            (existing["id"],),
+        )
+    else:
+        base = now_utc
+    c.execute(
+        "INSERT INTO subscriptions (user_id, plan, start_date, expire_date, status, "
+        "license_id, selfbot_tag, created_at) VALUES (?, ?, ?, ?, 'active', NULL, NULL, ?)",
+        (user_id, plan_name, _format_date(now_utc),
+         _format_date(base + timedelta(days=days)), _now()),
+    )
+    _sub_cache.pop(user_id, None)
+    return days
+
+
+def maybe_award_affiliate(user_id: int, order_id: int, amount_toman: int) -> None:
+    try:
+        urow = get_user(user_id)
+        if urow and urow.get("referred_by"):
+            pct = int(get_setting("affiliate_commission_percent", "10") or "10")
+            create_affiliate_commission(
+                int(urow["referred_by"]), int(user_id), int(order_id),
+                int(amount_toman or 0), pct,
+            )
+    except Exception as exc:
+        print(f"⚠️ [affiliate] award failed: {type(exc).__name__}: {exc}")
+
+
+def fulfill_gateway_payment(ref: str, method: str, amount: int, order_id: int = None) -> dict:
+    """Idempotent gateway fulfillment.
+
+    Same ref after the order is paid -> already_processed (no wallet credit).
+    Different captured ref for an already-paid order -> wallet credit once.
+    Pending order -> mark paid and create subscription in one IMMEDIATE txn.
+    """
+    ref = str(ref or "").strip()
+    method = str(method or "").strip()
+    if not ref:
+        return {"status": "invalid", "error": "missing_ref"}
+    ensure_order_gateway_schema()
+    order = None
+    if order_id is not None:
+        order = get_order(order_id)
+    if order is None:
+        order = find_order_by_gateway_ref(ref)
+    if order is None:
+        return {"status": "invalid", "error": "order_not_found"}
+    stored = (order.get("gateway_ref") or order.get("txid") or "")
+    if order["status"] == ORDER_STATUS_PAID:
+        if stored == ref:
+            return {"status": "already_processed", "order_id": order["id"],
+                    "user_id": order["user_id"], "dedicated": order["plan"] == DEDICATED_BOT_PLAN}
+        cred = credit_gateway_capture(int(order["user_id"]), int(amount), method, tx_ref=ref)
+        if cred.get("ok"):
+            return {"status": "overpay_credited", "order_id": order["id"],
+                    "user_id": order["user_id"], "balance": cred.get("balance")}
+        if cred.get("error") == "already_credited":
+            return {"status": "overpay_already_credited", "order_id": order["id"],
+                    "user_id": order["user_id"]}
+        return {"status": "already_processed", "order_id": order["id"],
+                "user_id": order["user_id"]}
+    if order["status"] != ORDER_STATUS_PENDING:
+        return {"status": "invalid", "error": "order_not_pending"}
+    if int(order["amount_toman"]) != int(amount):
+        return {"status": "invalid", "error": "amount_mismatch"}
+    dedicated = order["plan"] == DEDICATED_BOT_PLAN
+    days = 0
+    with _conn_immediate() as c:
+        cur = c.execute(
+            "UPDATE orders SET status = 'paid', pay_method = ?, paid_at = ?, "
+            "gateway_ref = COALESCE(gateway_ref, ?), txid = COALESCE(txid, ?) "
+            "WHERE id = ? AND status = 'pending'",
+            (method, _now(), ref, ref, order["id"]),
+        )
+        if cur.rowcount == 0:
+            paid_now = c.execute("SELECT * FROM orders WHERE id = ?", (order["id"],)).fetchone()
+            if paid_now and paid_now["status"] == ORDER_STATUS_PAID:
+                stored_now = (paid_now["gateway_ref"] if "gateway_ref" in paid_now.keys() else None) or paid_now["txid"]
+                if stored_now == ref:
+                    return {"status": "already_processed", "order_id": order["id"],
+                            "user_id": order["user_id"], "dedicated": dedicated}
+            return {"status": "invalid", "error": "order_not_pending"}
+        if not dedicated:
+            days = _insert_subscription_locked(c, int(order["user_id"]), order["plan"])
+    maybe_award_affiliate(int(order["user_id"]), int(order["id"]), int(order["amount_toman"]))
+    maybe_fulfill_group_order(order_id=order["id"])
+    log_action(int(order["user_id"]), "gateway_paid", f"order={order['id']}, method={method}, ref={ref}")
+    return {
+        "status": "paid",
+        "order_id": order["id"],
+        "user_id": order["user_id"],
+        "plan": order["plan"],
+        "days": days,
+        "dedicated": dedicated,
+        "amount": int(order["amount_toman"]),
+    }
+
+
+def subscription_allows_web_login(user_id: int) -> bool:
+    sub = get_active_subscription(user_id)
+    if not sub:
+        return False
+    try:
+        expire_dt = _parse_date(sub["expire_date"])
+        expire_end = expire_dt + timedelta(hours=23, minutes=59, seconds=59)
+        return expire_end >= datetime.now(timezone.utc)
+    except Exception:
+        return False
+
+
+def reconcile_wallet_balances() -> dict:
+    mismatches = []
+    with _conn() as c:
+        users = c.execute("SELECT user_id, wallet_balance FROM users").fetchall()
+        for u in users:
+            summed = c.execute(
+                "SELECT COALESCE(SUM(amount), 0) FROM wallet_transactions WHERE user_id = ?",
+                (u["user_id"],),
+            ).fetchone()[0]
+            bal = int(u["wallet_balance"] or 0)
+            if int(summed) != bal:
+                mismatches.append({
+                    "user_id": u["user_id"],
+                    "wallet_balance": bal,
+                    "ledger_sum": int(summed),
+                })
+    return {"ok": True, "mismatches": mismatches}
+
+
 # این توابع با فراخوانی API Zarinpal یه payment می‌سازه و بعد از پرداخت
 # callback رو handle می‌کنه. OWNER باید merchant_id رو در settings ست کنه.
 def create_zarinpal_payment(order_id: int, callback_url: str) -> dict:
@@ -3438,12 +3702,9 @@ def create_zarinpal_payment(order_id: int, callback_url: str) -> dict:
             resp = _json.loads(r.read().decode())
         if resp.get("data", {}).get("code") == 100:
             authority = resp["data"]["authority"]
-            # ثبت authority در سفارش
-            with _conn_immediate() as c:
-                c.execute(
-                    "UPDATE orders SET pay_method = 'zarinpal', txid = ? WHERE id = ?",
-                    (authority, order_id),
-                )
+            recorded = record_gateway_ref(order_id, "zarinpal", authority)
+            if not recorded.get("ok"):
+                return {"error": recorded.get("error", "gateway_ref_rejected")}
             url = f"https://www.zarinpal.com/pg/StartPay/{authority}"
             return {"ok": True, "url": url, "authority": authority}
         return {"error": f"zarinpal_error: {resp}"}
@@ -3478,11 +3739,9 @@ def create_zibal_payment(order_id: int, callback_url: str) -> dict:
             resp = _json.loads(r.read().decode())
         if resp.get("result") == 100:
             track_id = resp.get("trackId")
-            with _conn_immediate() as c:
-                c.execute(
-                    "UPDATE orders SET pay_method = 'zibal', txid = ? WHERE id = ?",
-                    (str(track_id), order_id),
-                )
+            recorded = record_gateway_ref(order_id, "zibal", str(track_id))
+            if not recorded.get("ok"):
+                return {"error": recorded.get("error", "gateway_ref_rejected")}
             url = f"https://gateway.zibal.ir/start/{track_id}"
             return {"ok": True, "url": url, "track_id": track_id}
         return {"error": f"zibal_error: {resp}"}
@@ -4418,7 +4677,9 @@ def list_expiring_subscriptions(within_hours: int = 24) -> list:
     cutoff = now_utc + timedelta(hours=within_hours)
     with _conn() as c:
         rows = c.execute(
-            "SELECT * FROM subscriptions WHERE status = 'active' AND warned_24h = 0"
+            "SELECT * FROM subscriptions WHERE status = 'active' AND warned_24h = 0 "
+            "AND expire_date <= ?",
+            ((cutoff + timedelta(days=1)).strftime("%Y-%m-%d"),),
         ).fetchall()
     result = []
     for r in rows:
@@ -4443,8 +4704,12 @@ def list_expired_subscriptions() -> list:
     list_expiring_subscriptions هم‌پوشانی نداشته باشد.
     """
     now_utc = datetime.now(timezone.utc)
+    today = now_utc.strftime("%Y-%m-%d")
     with _conn() as c:
-        rows = c.execute("SELECT * FROM subscriptions WHERE status = 'active'").fetchall()
+        rows = c.execute(
+            "SELECT * FROM subscriptions WHERE status = 'active' AND expire_date < ?",
+            (today,),
+        ).fetchall()
     result = []
     for r in rows:
         expire_dt = _parse_date(r["expire_date"])
@@ -5138,6 +5403,18 @@ def approve_card_payment_atomic(payment_id: int, reviewed_by: int) -> dict:
             (payment_id, _now(), payment_id),
         )
     log_action(reviewed_by, "approve_card_payment", f"payment={payment_id}, plan={pay['plan']}")
+    try:
+        with _conn() as c:
+            linked = c.execute(
+                "SELECT id, amount_toman, user_id FROM orders WHERE payment_id = ? LIMIT 1",
+                (payment_id,),
+            ).fetchone()
+        if linked:
+            maybe_award_affiliate(int(linked["user_id"]), int(linked["id"]), int(linked["amount_toman"] or pay.get("amount") or 0))
+        else:
+            maybe_award_affiliate(int(pay["user_id"]), 1000000000 + int(payment_id), int(pay.get("amount") or 0))
+    except Exception as _aff_e:
+        print(f"⚠️ [affiliate] card approve hook failed: {_aff_e}")
     # v2.17.0: اگر فاکتورِ متصل دسته‌جمعی بود، لایسنس‌های اعضا را بساز/بفرست
     maybe_fulfill_group_order(payment_id=payment_id)
     return {"applied": True, "plan": pay["plan"], "user_id": user_id,
@@ -8571,7 +8848,7 @@ DEBUG = os.environ.get("DEBUG", "").strip() == "1"
 # اجراست (مثلاً هنگام گزارش باگ، می‌توان از کاربر خواست این عدد را در
 # ابتدای لاگ اجرا چک کند تا مطمئن شد فایل صحیح deploy شده و __pycache__
 # قدیمی اجرا نمی‌شود).
-BUILD_VERSION = "2026-10-25-v2.23.10"
+BUILD_VERSION = "2026-12-28-v2.24.0"
 
 # ══════════════════════════════════════════════════════════════════
 #  PATCH (v2.4.0): سیستم چندزبانه (i18n)
@@ -12061,6 +12338,30 @@ async def _panel_ipc_dispatch(req: dict) -> dict:
     if op == "ping":
         return {"ok": True}
 
+    if op == "admin_stop":
+        if not is_owner_bypass(uid):
+            return {"ok": False, "error": "forbidden"}
+        tag = req.get("tag")
+        if not isinstance(tag, str) or not tag:
+            return {"ok": False, "error": "bad_request"}
+        stopped = await ensure_stopped(tag, "panel_ipc.admin_stop")
+        return {"ok": bool(stopped), "stopped": bool(stopped)}
+
+    if op == "post_pay":
+        dedicated = bool(req.get("dedicated"))
+        bot = _SAAS_BOT_REF
+        if bot is None:
+            return {"ok": False, "error": "saas_unavailable"}
+        try:
+            if dedicated:
+                await bot._activate_dedicated_bot({"id": None, "user_id": uid})
+            else:
+                await bot._resume_user_selfbots(uid)
+            return {"ok": True}
+        except Exception as exc:
+            print(f"⚠️ [panel_ipc] post_pay failed: {type(exc).__name__}: {exc}")
+            return {"ok": False, "error": "post_pay_failed"}
+
     def _bot_client(tag: str):
         entry = ACCOUNTS.get(tag)
         bot = getattr(entry, "bot", None) if entry else None
@@ -12167,7 +12468,17 @@ async def _panel_ipc_dispatch(req: dict) -> dict:
         except (TypeError, ValueError):
             return {"ok": False, "error": "bad_request"}
         entity = await client.get_entity(chat_id)
-        result = await client.send_message(entity, text)
+        try:
+            result = await client.send_message(entity, text)
+        except Exception as send_exc:
+            wait = getattr(send_exc, "seconds", None)
+            if wait is not None or type(send_exc).__name__ == "FloodWaitError":
+                return {
+                    "ok": False,
+                    "error": "flood_wait",
+                    "retry_after": int(wait or 30),
+                }
+            raise
         return {
             "ok": True,
             "message_id": result.id,

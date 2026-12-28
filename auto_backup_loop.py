@@ -65,7 +65,7 @@ def _run():
         waited = 0
         while waited < delay:
             step = min(60, delay - waited); time.sleep(step); waited += step
-            _log(f"HEARTBEAT tehran={datetime.now(TZ).isoformat()}")
+            pass  # heartbeat logging disabled to keep logs bounded
         try: _make_backup()
         except Exception as e: _log(f"ERROR scheduled backup {e}")
 

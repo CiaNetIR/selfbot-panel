@@ -30,9 +30,16 @@ def _connect(path: str) -> sqlite3.Connection:
             csrf TEXT NOT NULL,
             created_at REAL NOT NULL,
             active_tag TEXT,
-            live_started_at REAL
+            live_started_at REAL,
+            role TEXT
         )"""
     )
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(panel_web_sessions)").fetchall()}
+        if "role" not in cols:
+            conn.execute("ALTER TABLE panel_web_sessions ADD COLUMN role TEXT")
+    except sqlite3.Error:
+        pass
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -41,23 +48,24 @@ def _connect(path: str) -> sqlite3.Connection:
 
 
 def put(path: str, token: str, kind: str, csrf: str, created_at: float,
-        user_id=None, active_tag=None, live_started_at=None) -> None:
+        user_id=None, active_tag=None, live_started_at=None, role=None) -> None:
     if kind not in ("admin", "user"):
         raise ValueError("bad session kind")
     with _connect(path) as c:
         c.execute(
             """INSERT INTO panel_web_sessions
-               (token, kind, user_id, csrf, created_at, active_tag, live_started_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)
+               (token, kind, user_id, csrf, created_at, active_tag, live_started_at, role)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(token) DO UPDATE SET
                  kind=excluded.kind,
                  user_id=excluded.user_id,
                  csrf=excluded.csrf,
                  created_at=excluded.created_at,
                  active_tag=excluded.active_tag,
-                 live_started_at=excluded.live_started_at
+                 live_started_at=excluded.live_started_at,
+                 role=excluded.role
             """,
-            (token, kind, user_id, csrf, float(created_at), active_tag, live_started_at),
+            (token, kind, user_id, csrf, float(created_at), active_tag, live_started_at, role),
         )
 
 

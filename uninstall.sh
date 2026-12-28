@@ -62,7 +62,7 @@ systemctl disable cianet-watchdog.timer 2>/dev/null || true
 rm -f /etc/systemd/system/cianet-watchdog.service
 rm -f /etc/systemd/system/cianet-watchdog.timer
 # v2.23.9 (AUDIT-47 51-f#14): لاگ‌های watchdog هم پاک شوند (جاماندنِ بقیهٔ نصب)
-rm -f /var/log/cianet-watchdog.log 2>/dev/null || true
+rm -f /var/log/cianet-watchdog.log /var/log/selfbot-watchdog.log 2>/dev/null || true
 journalctl --rotate 2>/dev/null || true
 rm -f /etc/systemd/system/multi-user.target.wants/selfbot.service
 rm -f /etc/systemd/system/multi-user.target.wants/cianet-panel.service
@@ -87,9 +87,15 @@ else
     echo -e "${YELLOW}۵. بکاپ دیتابیس‌ها و تنظیمات...${NC}"
     mkdir -p "$BACKUP_DIR"
     BACKUP_FAILED=0
-    for ITEM in saas.db bot_data.db config.json sessions; do
+    for ITEM in saas.db bot_data.db config.json sessions backups data; do
         if [ -e "/opt/cianet/$ITEM" ]; then
             cp -a "/opt/cianet/$ITEM" "$BACKUP_DIR/" || BACKUP_FAILED=1
+        fi
+    done
+    for ENVF in /etc/selfbot.env /etc/cianet.env; do
+        if [ -f "$ENVF" ]; then
+            cp -a "$ENVF" "$BACKUP_DIR/" || BACKUP_FAILED=1
+            chmod 600 "$BACKUP_DIR/$(basename "$ENVF")" 2>/dev/null || true
         fi
     done
     if [ "$BACKUP_FAILED" = "1" ]; then
@@ -120,6 +126,7 @@ apt remove -y cloudflared 2>/dev/null || true
 # v2.23.9 (AUDIT-47 51-f#14): repoهای aptِ اضافه‌شده توسط نصب‌کننده هم پاک شوند
 # (nodesource که install_panel.sh اضافه می‌کند + کلید مربوط).
 rm -f /etc/apt/sources.list.d/nodesource.list 2>/dev/null || true
+rm -f /etc/apt/sources.list.d/cloudflared.list 2>/dev/null || true
 rm -f /etc/apt/sources.list.d/nodesource*.list 2>/dev/null || true
 rm -f /usr/share/keyrings/nodesource.gpg 2>/dev/null || true
 rm -f /usr/local/bin/cloudflared 2>/dev/null || true

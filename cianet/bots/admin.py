@@ -3072,6 +3072,15 @@ class AdminBot:
             self.wizards.pop(event.sender_id, None)
             return
         session_path = os.path.join(self.sb.SESSIONS_DIR, tag)
+        if tag in cfg:
+            stopped = await ensure_stopped(tag, "AdminBot._do_send_code")
+            if not stopped:
+                await event.respond(
+                    "❌ توقف اکانت در حال اجرا ممکن نشد — لاگین جدید شروع نشد.",
+                    buttons=[UI.nav_row(back=False)],
+                )
+                self.wizards.pop(event.sender_id, None)
+                return
         temp_client = TelegramClient(
             session_path, api_id, api_hash,
             proxy=proxy_cfg,

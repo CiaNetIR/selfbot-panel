@@ -8,12 +8,15 @@ import time
 import types
 import unittest
 
-if "telethon" not in sys.modules:
-    _tg = types.ModuleType("telethon")
-    _tg.TelegramClient = object
-    _tg.Button = object
-    _tg.errors = types.SimpleNamespace()
-    sys.modules["telethon"] = _tg
+try:
+    import telethon  # noqa: F401
+except ImportError:
+    if "telethon" not in sys.modules:
+        _tg = types.ModuleType("telethon")
+        _tg.TelegramClient = object
+        _tg.Button = object
+        _tg.errors = types.SimpleNamespace()
+        sys.modules["telethon"] = _tg
 
 import cianet.core as core
 
